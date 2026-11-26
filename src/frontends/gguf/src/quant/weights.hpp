@@ -77,6 +77,10 @@ std::shared_ptr<ov::Node> make_weight_node(const WeightTensors& tensors,
                                            GgufTensorType qtype,
                                            const std::string& name = "weight");
 
+// A tensor for weight data held in host memory; 1 MB and larger it is page aligned, so an integrated-GPU plugin can
+// wrap it as a device buffer instead of copying it.
+ov::Tensor make_weight_tensor(const ov::element::Type& type, const ov::Shape& shape);
+
 std::shared_ptr<ov::Node> make_weight_node(const GgufWeight& source);
 // u8 shape {1, E, M, K/32, 17} of a packed MXFP4 expert tensor with ggml shape [..., E, M, K].
 ov::Shape mxfp4_packed_shape(const ov::Shape& shape);
