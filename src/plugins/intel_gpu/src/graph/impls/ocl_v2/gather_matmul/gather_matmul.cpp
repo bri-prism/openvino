@@ -353,8 +353,6 @@ private:
 
         dnnl::primitive_attr attr;
         attr.set_fpmath_mode(dnnl::fpmath_mode::f16, true);
-        // Zero points carry their own type (u8 for u2/u3 weights, see ExpandGatherMatmulScalarZeroPoint)
-        const auto zp_dt = desc->has_zp ? convert_data_type(impl_params.input_layouts[gather_matmul::BGMInputIdx::WEIGHT_ZP].data_type) : w_dt;
 
         if (is_quantized) {
             const bool has_groups = (weight_group_size > 0);
