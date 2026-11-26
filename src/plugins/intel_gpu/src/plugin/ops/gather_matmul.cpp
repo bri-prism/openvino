@@ -213,11 +213,12 @@ static void CreateGatherMatmulRawOp(ProgramBuilder& p, const std::shared_ptr<ov:
     const std::string layerName = layer_type_name_ID(op);
     const auto blocks = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(1));
     OPENVINO_ASSERT(blocks && blocks->get_element_type() == ov::element::u8 && blocks->get_shape().size() == 3,
-                    "GatherMatmulRaw: blocks must be a u8 [E, N, K / 128 * 28] constant");
+                    "GatherMatmulRaw: blocks must be a u8 [E, N, K / 128 * block_bytes] constant");
     // The blocks constant is already a u8 data primitive with exactly these bytes (inputs[1]): use it as is. A private
     // copy here would keep both on the device until the end of the build (the orphaned constant is only dropped then).
     cldnn::gather_matmul bgm(layerName, inputs, has_bias, /*has_zp=*/false, n_activated_experts);
-    bgm.weights_ptq1 = true;
+    bgm.weights_ptq1 = op->get_block_bytes() == 28;
+    bgm.weights_q1raw = op->get_block_bytes() == 18;
     bgm.t1_k = op->get_k();
     p.add_primitive(*op, bgm);
 }

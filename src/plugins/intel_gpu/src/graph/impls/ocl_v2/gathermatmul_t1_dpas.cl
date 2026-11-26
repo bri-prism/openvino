@@ -45,6 +45,15 @@
 #    define ZP_F U1_ZP
 #    define ROW_BYTES (K_SIZE / 8)
 #    define GPU_ 1
+#elif WEIGHTS_Q1RAW
+// GGUF Q1_0 blocks as stored: 18 bytes per 128 values (f16 d, then 128 bits, value j = bit j % 8 of byte j / 8), value
+// (2b - 1) * d = (b - 0.5) * 2d: u1's operand layout with the bits in the other order, zero point 0.5, scale 2d.
+// Blocks are only 2-byte aligned, so they are read as ushorts.
+#    define UNIT_VALUES 128
+#    define NCH 4
+#    define ZP_F 0.5f
+#    define ROW_BYTES (K_SIZE / 128 * 18)
+#    define GPU_ 1
 #else
 #    define UNIT_VALUES 256
 #    define NCH 10
@@ -102,7 +111,7 @@ inline int FUNC(ptq1_value)(int n, int b) {
 }
 #endif
 
-#if !WEIGHTS_U1 && !WEIGHTS_PTQ1
+#if !WEIGHTS_U1 && !WEIGHTS_PTQ1 && !WEIGHTS_Q1RAW
 // operand list entry for chunk c, slot j (0..7): (k, i, mask); pads -> mask 0
 inline void FUNC(t1_op)(int c, int j, int* k, int* i, uint* mask) {
     const int grp = c / 5, o = (c % 5) * 8 + j;
@@ -253,7 +262,7 @@ KERNEL(gathermatmul_t1_dpas)(const __global half* X,
                 const uint vi = unit * UNIT_VALUES + pv;
                 v = convert_int_rte((float)a[vi] / XS[row * NG + vi / G]);
             }
-#elif WEIGHTS_U1
+#elif WEIGHTS_U1 || WEIGHTS_Q1RAW
             const uint k = (c * 8 + j) / 4, i = (c * 8 + j) % 4;
             const uint b = i * 4 + t;
             const uint vi = unit * UNIT_VALUES + 64 * (b / 8) + 8 * (b % 8) + k;
@@ -281,7 +290,7 @@ KERNEL(gathermatmul_t1_dpas)(const __global ushort* XD,
                              const __global float* XS,
                              const __global int* XSUM,
                              const __global uchar* WALL,
-#if !WEIGHTS_PTQ1
+#if !WEIGHTS_PTQ1 && !WEIGHTS_Q1RAW
                              const __global SCALE_T* SALL,
 #endif
                              __global half* Y,
@@ -299,7 +308,7 @@ KERNEL(gathermatmul_t1_dpas)(const __global ushort* XD,
     const uint n = get_group_id(1) * (WG_SG * SIMD) + sg * SIMD + lane;
     const uint nn = min(n, (uint)N_SIZE - 1);
     const __global uint* w = (const __global uint*)(WALL + ((size_t)expert * N_SIZE + nn) * ROW_BYTES);
-#if !WEIGHTS_PTQ1
+#if !WEIGHTS_PTQ1 && !WEIGHTS_Q1RAW
     const __global SCALE_T* sc = SALL + (size_t)expert * NG * N_SIZE + nn;
 #endif
     float acc[SUBT][8];
@@ -326,6 +335,12 @@ KERNEL(gathermatmul_t1_dpas)(const __global ushort* XD,
             FUNC_CALL(ptq1_op)(c, j, &n, &i, &mask);
             B[c * 8 + j] = dg[n][i] & mask;
         }
+#elif WEIGHTS_Q1RAW
+        const __global ushort* wh = (const __global ushort*)(WALL + ((size_t)expert * N_SIZE + nn) * ROW_BYTES) + p * 9;
+        const float blk_scale = 2.f * (float)as_half(wh[0]);
+        uint wv[4];
+        unroll_for(int i = 0; i < 4; ++i) wv[i] = (uint)wh[1 + 2 * i] | ((uint)wh[2 + 2 * i] << 16);
+        unroll_for(int o = 0; o < 32; ++o) B[o] = (wv[o % 4] >> (o / 4)) & 0x01010101u;
 #elif WEIGHTS_U1
         uint wv[4];
         unroll_for(int i = 0; i < 4; ++i) wv[i] = w[p * 4 + i];
@@ -364,7 +379,7 @@ KERNEL(gathermatmul_t1_dpas)(const __global ushort* XD,
                         ai = intel_sub_group_i8_i8_matrix_mad_k32(a, b, ai);
                     }
                     const uint g = p * GPU_ + grp;
-#if WEIGHTS_PTQ1
+#if WEIGHTS_PTQ1 || WEIGHTS_Q1RAW
                     const float ws = blk_scale;
 #else
                     const float ws = SCALE_VAL(sc[(size_t)g * N_SIZE]);

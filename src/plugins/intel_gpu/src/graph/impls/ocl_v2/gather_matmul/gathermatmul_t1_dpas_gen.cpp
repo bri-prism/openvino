@@ -24,19 +24,23 @@ size_t scale_groups(const RuntimeParams& params) {
     return scale_layout.count() / (weight_shape[0] * weight_shape[1]);
 }
 
-// unit = values decoded per step: t1 256 (2 groups), u1 128, ptq1 128 (one block; 40 operand dwords, 5 chunks)
-enum class Fmt { T1, U1, PTQ1 };
+// unit = values decoded per step: t1 256 (2 groups), u1 128, ptq1 128 (one block; 40 operand dwords, 5 chunks),
+// q1raw 128 (one block; u1's operand layout)
+enum class Fmt { T1, U1, PTQ1, Q1RAW };
 Fmt fmt_of(const gather_matmul& d) {
+    if (d.weights_q1raw) {
+        return Fmt::Q1RAW;
+    }
     return d.weights_ptq1 ? Fmt::PTQ1 : (d.weights_u1 ? Fmt::U1 : Fmt::T1);
 }
 size_t unit_values(Fmt f) {
     return f == Fmt::T1 ? 256 : 128;
 }
 size_t chunks(Fmt f) {
-    return f == Fmt::T1 ? 10 : (f == Fmt::U1 ? 4 : 5);
+    return f == Fmt::T1 ? 10 : ((f == Fmt::U1 || f == Fmt::Q1RAW) ? 4 : 5);
 }
 size_t subt(Fmt f) {
-    return f == Fmt::U1 ? 4 : 2;
+    return (f == Fmt::U1 || f == Fmt::Q1RAW) ? 4 : 2;
 }
 size_t round_up(size_t v, size_t m) {
     return (v + m - 1) / m * m;
@@ -45,7 +49,7 @@ size_t round_up(size_t v, size_t m) {
 
 bool gathermatmul_t1_dpas_supported(const RuntimeParams& params) {
     const auto desc = params.typed_desc<gather_matmul>();
-    if (desc->weights_ptq1) {
+    if (desc->weights_ptq1 || desc->weights_q1raw) {
         return desc->t1_k > 0 && desc->t1_k % 128 == 0;
     }
     if (!desc->weights_t1 && !desc->weights_u1) {
@@ -86,6 +90,9 @@ JitConstants GatherMatmulT1DpasGenerator::get_jit_constants(const RuntimeParams&
     jit.make("SUBT", subt(fmt_of(*desc)));
     if (desc->weights_ptq1) {
         jit.make("WEIGHTS_PTQ1", 1);
+    }
+    if (desc->weights_q1raw) {
+        jit.make("WEIGHTS_Q1RAW", 1);
     }
     if (desc->scales_fp8) {
         jit.make("SCALES_FP8", 1);
@@ -163,7 +170,7 @@ Arguments GatherMatmulT1DpasGenerator::get_arguments_desc(const RuntimeParams& p
         ib(T1D_XS);
         ib(T1D_XSUM);
         in(gather_matmul::BGMInputIdx::WEIGHT);
-        if (!params.typed_desc<gather_matmul>()->weights_ptq1) {
+        if (!params.typed_desc<gather_matmul>()->weights_ptq1 && !params.typed_desc<gather_matmul>()->weights_q1raw) {
             in(gather_matmul::BGMInputIdx::WEIGHT_SCALE);
         }
         args.push_back({ArgumentDescriptor::Types::OUTPUT, 0});
