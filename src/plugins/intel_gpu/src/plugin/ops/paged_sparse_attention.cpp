@@ -50,7 +50,10 @@ bool derive_heads(const ov::op::internal::PagedSparseAttention& op, SparsePAConf
     const auto value_width = static_dim(op.get_input_partial_shape(In::VALUE), 2, 1);
     const auto selection_heads = static_dim(op.get_input_partial_shape(In::SELECTED_BLOCK_INDICES), 3, 1);
     if (!query_width || !key_width || !value_width || !selection_heads) {
-        reason = "the query / key / value widths and the selection head count must be static";
+        reason = "the query / key / value widths and the selection head count must be static (q " +
+                 op.get_input_partial_shape(In::QUERY).to_string() + ", k " + op.get_input_partial_shape(In::KEY).to_string() + ", v " +
+                 op.get_input_partial_shape(In::VALUE).to_string() + ", selected " +
+                 op.get_input_partial_shape(In::SELECTED_BLOCK_INDICES).to_string() + ")";
         return false;
     }
     const auto k_heads = rt_size(op, "num_k_heads");
