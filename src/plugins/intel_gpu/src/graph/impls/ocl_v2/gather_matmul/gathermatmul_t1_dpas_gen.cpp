@@ -24,14 +24,19 @@ size_t scale_groups(const RuntimeParams& params) {
     return scale_layout.count() / (weight_shape[0] * weight_shape[1]);
 }
 
-size_t unit_values(bool u1) {
-    return u1 ? 128 : 256;
+// unit = values decoded per step: t1 256 (2 groups), u1 128, ptq1 128 (one block; 40 operand dwords, 5 chunks)
+enum class Fmt { T1, U1, PTQ1 };
+Fmt fmt_of(const gather_matmul& d) {
+    return d.weights_ptq1 ? Fmt::PTQ1 : (d.weights_u1 ? Fmt::U1 : Fmt::T1);
 }
-size_t chunks(bool u1) {
-    return u1 ? 4 : 10;
+size_t unit_values(Fmt f) {
+    return f == Fmt::T1 ? 256 : 128;
 }
-size_t subt(bool u1) {
-    return u1 ? 4 : 2;
+size_t chunks(Fmt f) {
+    return f == Fmt::T1 ? 10 : (f == Fmt::U1 ? 4 : 5);
+}
+size_t subt(Fmt f) {
+    return f == Fmt::U1 ? 4 : 2;
 }
 size_t round_up(size_t v, size_t m) {
     return (v + m - 1) / m * m;
@@ -40,12 +45,15 @@ size_t round_up(size_t v, size_t m) {
 
 bool gathermatmul_t1_dpas_supported(const RuntimeParams& params) {
     const auto desc = params.typed_desc<gather_matmul>();
+    if (desc->weights_ptq1) {
+        return desc->t1_k > 0 && desc->t1_k % 128 == 0;
+    }
     if (!desc->weights_t1 && !desc->weights_u1) {
         return false;
     }
     const auto k = static_cast<size_t>(desc->t1_k);
     const size_t groups = scale_groups(params);
-    return groups > 0 && k == groups * 128 && k % unit_values(desc->weights_u1) == 0;
+    return groups > 0 && k == groups * 128 && k % unit_values(fmt_of(*desc)) == 0;
 }
 
 size_t gathermatmul_t1_dpas_min_tokens() {
@@ -62,9 +70,9 @@ size_t gathermatmul_t1_dpas_max_subtiles(size_t rows, size_t n_experts) {
 
 size_t gathermatmul_t1_dpas_xd_elems(const RuntimeParams& params, size_t max_subtiles) {
     const auto desc = params.typed_desc<gather_matmul>();
-    const bool u1 = desc->weights_u1;
-    const size_t units = static_cast<size_t>(desc->t1_k) / unit_values(u1);
-    return max_subtiles * units * chunks(u1) * kChunkShorts;
+    const auto f = fmt_of(*desc);
+    const size_t units = static_cast<size_t>(desc->t1_k) / unit_values(f);
+    return max_subtiles * units * chunks(f) * kChunkShorts;
 }
 
 JitConstants GatherMatmulT1DpasGenerator::get_jit_constants(const RuntimeParams& params) const {
@@ -75,7 +83,10 @@ JitConstants GatherMatmulT1DpasGenerator::get_jit_constants(const RuntimeParams&
     jit.make("K_SIZE", static_cast<size_t>(desc->t1_k));
     jit.make("N_SIZE", weight_shape[1]);
     jit.make("N_EXPERTS", weight_shape[0]);
-    jit.make("SUBT", subt(desc->weights_u1));
+    jit.make("SUBT", subt(fmt_of(*desc)));
+    if (desc->weights_ptq1) {
+        jit.make("WEIGHTS_PTQ1", 1);
+    }
     if (desc->scales_fp8) {
         jit.make("SCALES_FP8", 1);
     }
@@ -152,7 +163,9 @@ Arguments GatherMatmulT1DpasGenerator::get_arguments_desc(const RuntimeParams& p
         ib(T1D_XS);
         ib(T1D_XSUM);
         in(gather_matmul::BGMInputIdx::WEIGHT);
-        in(gather_matmul::BGMInputIdx::WEIGHT_SCALE);
+        if (!params.typed_desc<gather_matmul>()->weights_ptq1) {
+            in(gather_matmul::BGMInputIdx::WEIGHT_SCALE);
+        }
         args.push_back({ArgumentDescriptor::Types::OUTPUT, 0});
         ib(T1D_ROW_TOKEN);
         ib(T1D_ROW_SLOT);
@@ -172,7 +185,7 @@ DispatchDataFunc GatherMatmulT1DpasGenerator::get_dispatch_data_func() const {
         auto& scalars = kd.params.scalars;
         scalars.clear();
         const auto desc = params.typed_desc<gather_matmul>();
-        const bool u1 = desc->weights_u1;
+        const auto u1 = fmt_of(*desc);
         const size_t k = static_cast<size_t>(desc->t1_k);
         const auto& weight_shape = params.get_input_layout(gather_matmul::BGMInputIdx::WEIGHT).get_shape();
         const size_t n = weight_shape[1], n_experts = weight_shape[0];

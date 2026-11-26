@@ -17,6 +17,11 @@
 #include "intel_gpu/plugin/program_builder.hpp"
 #include "ov_ops/gather_matmul.hpp"
 #include "ov_ops/gather_matmul_compressed.hpp"
+#include "intel_gpu/op/gather_matmul_raw.hpp"
+
+namespace ov::op::internal {
+using GatherMatmulRaw = ov::intel_gpu::op::GatherMatmulRaw;
+}  // namespace ov::op::internal
 
 namespace ov::intel_gpu {
 using namespace cldnn;
@@ -208,7 +213,38 @@ static void CreateGatherMatmulCompressedOp(ProgramBuilder& p, const std::shared_
     p.add_primitive(*op, bgm);
 }
 
+// GGUF PTQ1_0 expert blocks (ConvertGatherMatmulRawPTQ1): the u8 block bytes go to the device as stored.
+static void CreateGatherMatmulRawOp(ProgramBuilder& p, const std::shared_ptr<ov::op::internal::GatherMatmulRaw>& op) {
+    auto inputs = p.GetInputInfo(op);
+    validate_inputs_count(op, {3, 4});
+    const auto& a_shape = op->get_input_partial_shape(0);
+    const int32_t n_activated_experts = a_shape[0].is_static() ? static_cast<int32_t>(a_shape[0].get_length()) : 0;
+    const bool has_bias = op->get_input_size() == 4 && ov::shape_size(op->get_input_shape(3)) > 1;
+    const std::string layerName = layer_type_name_ID(op);
+    const auto blocks = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(1));
+    OPENVINO_ASSERT(blocks && blocks->get_element_type() == ov::element::u8 && blocks->get_shape().size() == 3,
+                    "GatherMatmulRaw: blocks must be a u8 [E, N, K / 128 * 28] constant");
+    const auto& s = blocks->get_shape();
+    const cldnn::layout l(ov::PartialShape{static_cast<int64_t>(s[0]), static_cast<int64_t>(s[1]), static_cast<int64_t>(s[2])},
+                          cldnn::data_types::u8,
+                          cldnn::format::bfyx);
+    auto mem = p.get_engine().allocate_memory(l, false);
+    {
+        auto& stream = p.get_engine().get_service_stream();
+        cldnn::mem_lock<uint8_t, cldnn::mem_lock_type::write> lock{mem, stream};
+        std::memcpy(lock.data(), blocks->get_data_ptr(), ov::shape_size(s));
+    }
+    const std::string id = layerName + "_ptq1_blocks";
+    p.add_primitive(*op, cldnn::data(id, mem));
+    inputs[1] = cldnn::input_info(id);
+    cldnn::gather_matmul bgm(layerName, inputs, has_bias, /*has_zp=*/false, n_activated_experts);
+    bgm.weights_ptq1 = true;
+    bgm.t1_k = op->get_k();
+    p.add_primitive(*op, bgm);
+}
+
 REGISTER_FACTORY_IMPL(internal, GatherMatmul);
+REGISTER_FACTORY_IMPL(internal, GatherMatmulRaw);
 REGISTER_FACTORY_IMPL(internal, GatherMatmulCompressed);
 
 }  // namespace ov::intel_gpu
