@@ -38,6 +38,7 @@ struct GatherMatmulImpl : public ImplementationManager {
             ov::element::i8,
             ov::element::u8,
             ov::element::u2,  // oneDNN grouped matmul (ternary GGUF experts)
+            ov::element::u1,  // binary GGUF experts (gathermatmul_t1 / _t1_dpas kernels, weights_u1)
         };
 
         static const std::vector<ov::element::Type_t> supported_quant_param_types = {
