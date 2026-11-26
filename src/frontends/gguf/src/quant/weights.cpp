@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -211,8 +212,11 @@ std::shared_ptr<ov::Node> make_compressed(const WeightTensors& tensors, ov::elem
         // Binary value (2b - 1) * s written as the standard decompression (b - 0.5) * (2s): a scalar zero point
         // and per-group scales, so plugins see an ordinary u1 compressed weight. Doubling a scale is exact.
         const auto precision = tensors.scales.get_element_type();
-        // page-aligned (make_weight_tensor) so an integrated GPU can wrap it instead of copying it
-        ov::Tensor doubled = make_weight_tensor(precision, tensors.scales.get_shape());
+        // Expert tensors (rank >= 3) own their freshly filled scales: double them in place, so only one scale tensor
+        // stays alive. Rank-2 scales may be shared by tied projections and get a page-aligned copy (make_weight_tensor,
+        // so an integrated GPU can wrap it instead of copying it).
+        const bool in_place = tensors.scales.get_shape().size() >= 3;
+        ov::Tensor doubled = in_place ? tensors.scales : make_weight_tensor(precision, tensors.scales.get_shape());
         const size_t n = tensors.scales.get_size();
         if (precision == ov::element::f16) {
             const auto* src = tensors.scales.data<const ov::float16>();
@@ -741,6 +745,44 @@ std::shared_ptr<ov::Node> make_weight_node(const WeightTensors& tensors,
     OPENVINO_ASSERT(!format.has_zero_point() || tensors.zero_point, "[GGUF] missing zero-point tensor: ", name);
 
     std::shared_ptr<ov::Node> node;
+    static const bool holds_int8 = [] {
+        const char* v = std::getenv("OV_GGUF_HOLDS_INT8");
+        return v != nullptr && v[0] == '1';
+    }();
+    const ov::Tensor& pw = tensors.weight;
+    if (format.is_plain() && holds_int8 && (pw.get_element_type() == ov::element::bf16 || pw.get_element_type() == ov::element::f16) &&
+        pw.get_shape().size() == 2 && pw.get_size() >= (size_t{1} << 20) && name.find("token_embd") == std::string::npos) {
+        // Experiment (OV_GGUF_HOLDS_INT8=1): a high-precision 2-D weight requantized at load to per-row symmetric INT8,
+        // value q * s with s = max|w| / 127 per output row, as an ordinary compressed weight (i8 Constant, f16 [rows, 1]
+        // scale). Speed only: no accuracy claim.
+        const size_t rows = pw.get_shape()[0], cols = pw.get_shape()[1];
+        ov::Tensor q = make_weight_tensor(ov::element::i8, {rows, cols});
+        ov::Tensor sc = make_weight_tensor(ov::element::f16, {rows, 1});
+        const bool is_bf16 = pw.get_element_type() == ov::element::bf16;
+        const auto* wb = static_cast<const ov::bfloat16*>(pw.data());
+        const auto* wh = static_cast<const ov::float16*>(pw.data());
+        auto* qd = q.data<int8_t>();
+        auto* sd = sc.data<ov::float16>();
+        ov::parallel_for(rows, [&](size_t r) {
+            auto at = [&](size_t c) {
+                return is_bf16 ? static_cast<float>(wb[r * cols + c]) : static_cast<float>(wh[r * cols + c]);
+            };
+            float mx = 0.f;
+            for (size_t c = 0; c < cols; ++c)
+                mx = std::max(mx, std::fabs(at(c)));
+            const ov::float16 s16 = ov::float16(mx > 0.f ? mx / 127.f : 1.f);
+            const float inv = 1.f / static_cast<float>(s16);
+            for (size_t c = 0; c < cols; ++c)
+                qd[r * cols + c] = static_cast<int8_t>(std::max(-127.f, std::min(127.f, std::nearbyint(at(c) * inv))));
+            sd[r] = s16;
+        });
+        auto qn = make_shared_constant(ov::element::i8, {rows, cols}, q);
+        auto sn = make_shared_constant(ov::element::f16, {rows, 1}, sc);
+        auto dq = ov::decomposition::low_precision_dequantize(qn->output(0), sn->output(0));
+        node = std::make_shared<ov::op::v0::Convert>(dq, ov::element::f32);
+        node->set_friendly_name(name);
+        return node;
+    }
     if (format.is_plain()) {
         // Non-quantized weight: a plain Constant (converted to f32 for the translators).
         const ov::Tensor& w = tensors.weight;
