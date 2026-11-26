@@ -129,6 +129,8 @@ protected:
         jit.make("Q_L2_NORM_EPS", desc->q_l2_norm_eps);
         jit.make("K_L2_NORM_EPS", desc->k_l2_norm_eps);
         jit.make("SCALE_FACTOR", scale_factor);
+        // gate [tokens, H] (one decay per head) or [tokens, H, K] (per-key decay, KDA; ref kernel only)
+        jit.make("PER_KEY_GATE", params.get_input_layout(4).get_partial_shape().size() == 3 ? 1 : 0);
 
         return jit;
     }

@@ -18,6 +18,7 @@
 #include "common_utils/dispatch_utils.hpp"
 #include "common_utils/jitter.hpp"
 #include "gather_matmul_impl.hpp"
+#include "gathermatmul_t1_gen.hpp"
 #include "gather_matmul_inst.h"
 #include "ocl_v2/utils/fused_ops_jitter.hpp"
 
@@ -72,6 +73,8 @@ inline dnnl::memory::data_type convert_data_type(cldnn::data_types dt) {
         return dnnl::memory::data_type::s4;
     case cldnn::data_types::u4:
         return dnnl::memory::data_type::u4;
+    case cldnn::data_types::u2:
+        return dnnl::memory::data_type::u2;
     default:
         throw std::invalid_argument("[GPU] gather_matmul: unsupported cldnn->onednn type conversion");
     }
@@ -118,6 +121,8 @@ public:
     Stage::Ptr onednn_sort = make_stage<GatherMatmulOnednnSortGenerator>();
     Stage::Ptr onednn_scatter = make_stage<GatherMatmulScatterGenerator>();
 #endif
+    // Base-3 ternary (t1) weights: the only path for them, for every token count.
+    Stage::Ptr t1_gemv = make_stage<GatherMatmulT1Generator>();
 
     explicit GatherMatmulOCLImpl() : PrimitiveImplOCL(GatherMatmulImpl::get_type_info_static()) {
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
@@ -128,6 +133,10 @@ public:
     explicit GatherMatmulOCLImpl(const RuntimeParams& impl_param) : GatherMatmulOCLImpl() {
         auto params = impl_param;
         GPU_DEBUG_TRACE_DETAIL << "GatherMatmul create stages for dynamic = " << params.is_dynamic() << "\n";
+        if (params.typed_desc<gather_matmul>()->weights_t1 || params.typed_desc<gather_matmul>()->weights_u1) {
+            add_stage(t1_gemv, params);
+            return;
+        }
 
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
         // Non-u4/i4 weights have no functional OCL path; force onednn-grouped.
@@ -223,6 +232,11 @@ public:
     }
 
     [[nodiscard]] event::ptr execute(const std::vector<event::ptr>& events, primitive_inst& instance) override {
+        if (instance.get_impl_params()->typed_desc<gather_matmul>()->weights_t1 ||
+            instance.get_impl_params()->typed_desc<gather_matmul>()->weights_u1) {
+            update_rt_params(instance);
+            return execute_stage(events, instance, t1_gemv);
+        }
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
         const auto& params = *instance.get_impl_params();
         bool is_prefill = is_prefill_stage(params);
@@ -311,7 +325,8 @@ private:
         static const std::vector<cldnn::data_types> quantized_types = {cldnn::data_types::u4,
                                                                        cldnn::data_types::i4,
                                                                        cldnn::data_types::u8,
-                                                                       cldnn::data_types::i8};
+                                                                       cldnn::data_types::i8,
+                                                                       cldnn::data_types::u2};
         bool is_quantized = std::any_of(quantized_types.begin(), quantized_types.end(), [&](cldnn::data_types t) {
             return t == weights_layout.data_type;
         });
@@ -338,6 +353,8 @@ private:
 
         dnnl::primitive_attr attr;
         attr.set_fpmath_mode(dnnl::fpmath_mode::f16, true);
+        // Zero points carry their own type (u8 for u2/u3 weights, see ExpandGatherMatmulScalarZeroPoint)
+        const auto zp_dt = desc->has_zp ? convert_data_type(impl_params.input_layouts[gather_matmul::BGMInputIdx::WEIGHT_ZP].data_type) : w_dt;
 
         if (is_quantized) {
             const bool has_groups = (weight_group_size > 0);
