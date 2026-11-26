@@ -30,7 +30,16 @@
 #define SIMD 16
 #define G 128
 #define NG (K_SIZE / G)
-#if WEIGHTS_U1
+#if WEIGHTS_PTQ1
+// GGUF PTQ1_0 blocks as stored: 128 values in 28 bytes (7 uints): bytes 0..25 base-3 digits, bytes 26..27 f16 scale.
+// Byte b, digit n (n = 0..4, MSB first) holds value n * 16 + b (b < 16), 80 + n * 8 + (b - 16) (b < 24),
+// 120 + n * 2 + (b - 24) (b = 24, 25; n < 4). Operand dword (n, uint i) = 4 consecutive values.
+#    define UNIT_VALUES 128
+#    define NCH 5
+#    define ZP_F 1.0f
+#    define ROW_BYTES (K_SIZE / 128 * 28)
+#    define GPU_ 1
+#elif WEIGHTS_U1
 #    define UNIT_VALUES 128
 #    define NCH 4
 #    define ZP_F U1_ZP
@@ -62,7 +71,38 @@
 // the input row of a packed row (n_act == 1 broadcasts one row to all slots)
 #define SRC_ROW(prow) ((size_t)(min(row_slot[(prow)], n_act - 1) * n_tokens + row_token[(prow)]))
 
-#if !WEIGHTS_U1
+#if WEIGHTS_PTQ1
+// operand dword o = 8 c + j (0..39): digit n of uint i; o < 30: uints 0..5, all digits; o 30..33: uint 6 (bytes 24, 25),
+// digits 0..3, the scale half masked off; o >= 34: padding.
+inline void FUNC(ptq1_op)(int c, int j, int* n, int* i, uint* mask) {
+    const int o = c * 8 + j;
+    *mask = 0xFFFFFFFFu;
+    if (o < 30) {
+        *i = o / 5;
+        *n = o % 5;
+    } else if (o < 34) {
+        *i = 6;
+        *n = o - 30;
+        *mask = 0x0000FFFFu;
+    } else {
+        *i = 0;
+        *n = 0;
+        *mask = 0u;
+    }
+}
+// value index within the block of digit n of byte b, or -1
+inline int FUNC(ptq1_value)(int n, int b) {
+    if (b < 16)
+        return n * 16 + b;
+    if (b < 24)
+        return 80 + n * 8 + (b - 16);
+    if (b < 26 && n < 4)
+        return 120 + n * 2 + (b - 24);
+    return -1;
+}
+#endif
+
+#if !WEIGHTS_U1 && !WEIGHTS_PTQ1
 // operand list entry for chunk c, slot j (0..7): (k, i, mask); pads -> mask 0
 inline void FUNC(t1_op)(int c, int j, int* k, int* i, uint* mask) {
     const int grp = c / 5, o = (c % 5) * 8 + j;
@@ -204,7 +244,16 @@ KERNEL(gathermatmul_t1_dpas)(const __global half* X,
         for (uint h = 0; h < 2; ++h) {
             const uint j = l / 2, t = (l % 2) * 2 + h;
             int v = 0;
-#if WEIGHTS_U1
+#if WEIGHTS_PTQ1
+            int n, i;
+            uint mask;
+            FUNC_CALL(ptq1_op)(c, j, &n, &i, &mask);
+            const int pv = mask != 0u ? FUNC_CALL(ptq1_value)(n, i * 4 + t) : -1;
+            if (pv >= 0) {
+                const uint vi = unit * UNIT_VALUES + pv;
+                v = convert_int_rte((float)a[vi] / XS[row * NG + vi / G]);
+            }
+#elif WEIGHTS_U1
             const uint k = (c * 8 + j) / 4, i = (c * 8 + j) % 4;
             const uint b = i * 4 + t;
             const uint vi = unit * UNIT_VALUES + 64 * (b / 8) + 8 * (b % 8) + k;
@@ -232,7 +281,9 @@ KERNEL(gathermatmul_t1_dpas)(const __global ushort* XD,
                              const __global float* XS,
                              const __global int* XSUM,
                              const __global uchar* WALL,
+#if !WEIGHTS_PTQ1
                              const __global SCALE_T* SALL,
+#endif
                              __global half* Y,
                              const __global int* row_token,
                              const __global int* row_slot,
@@ -248,12 +299,34 @@ KERNEL(gathermatmul_t1_dpas)(const __global ushort* XD,
     const uint n = get_group_id(1) * (WG_SG * SIMD) + sg * SIMD + lane;
     const uint nn = min(n, (uint)N_SIZE - 1);
     const __global uint* w = (const __global uint*)(WALL + ((size_t)expert * N_SIZE + nn) * ROW_BYTES);
+#if !WEIGHTS_PTQ1
     const __global SCALE_T* sc = SALL + (size_t)expert * NG * N_SIZE + nn;
+#endif
     float acc[SUBT][8];
     unroll_for(int st = 0; st < SUBT; ++st) unroll_for(int r = 0; r < 8; ++r) acc[st][r] = 0.f;
     for (uint p = 0; p < UNITS; ++p) {
         uint B[NCH * 8];
-#if WEIGHTS_U1
+#if WEIGHTS_PTQ1
+        uint lo[7], hi[7], dg[5][7];
+        unroll_for(int i = 0; i < 7; ++i) {
+            const uint v = w[p * 7 + i];
+            lo[i] = v & 0x00FF00FFu;
+            hi[i] = (v >> 8) & 0x00FF00FFu;
+        }
+        const float blk_scale = (float)as_half((ushort)(w[p * 7 + 6] >> 16));
+        unroll_for(int k = 0; k < 5; ++k) unroll_for(int i = 0; i < 7; ++i) {
+            const uint tl = lo[i] * 3u, th = hi[i] * 3u;
+            lo[i] = tl & 0x00FF00FFu;
+            hi[i] = th & 0x00FF00FFu;
+            dg[k][i] = ((tl >> 8) & 0x00030003u) | (((th >> 8) & 0x00030003u) << 8);
+        }
+        unroll_for(int c = 0; c < NCH; ++c) unroll_for(int j = 0; j < 8; ++j) {
+            int n, i;
+            uint mask;
+            FUNC_CALL(ptq1_op)(c, j, &n, &i, &mask);
+            B[c * 8 + j] = dg[n][i] & mask;
+        }
+#elif WEIGHTS_U1
         uint wv[4];
         unroll_for(int i = 0; i < 4; ++i) wv[i] = w[p * 4 + i];
         unroll_for(int o = 0; o < 32; ++o) B[o] = (wv[o % 4] >> (7 - o / 4)) & 0x01010101u;
@@ -291,7 +364,11 @@ KERNEL(gathermatmul_t1_dpas)(const __global ushort* XD,
                         ai = intel_sub_group_i8_i8_matrix_mad_k32(a, b, ai);
                     }
                     const uint g = p * GPU_ + grp;
+#if WEIGHTS_PTQ1
+                    const float ws = blk_scale;
+#else
                     const float ws = SCALE_VAL(sc[(size_t)g * N_SIZE]);
+#endif
                     const int a8[8] = {ai.s0, ai.s1, ai.s2, ai.s3, ai.s4, ai.s5, ai.s6, ai.s7};
                     unroll_for(int r = 0; r < 8; ++r) {
                         // rows past 'live' read the (padded) neighbour rows; discarded at the store

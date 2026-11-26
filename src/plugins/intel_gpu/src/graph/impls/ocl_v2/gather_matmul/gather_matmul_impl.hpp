@@ -77,7 +77,7 @@ struct GatherMatmulImpl : public ImplementationManager {
             }
         }
 
-        if (has_quant_weight) {
+        if (has_quant_weight && !desc.weights_ptq1) {
             // ZP is a placeholder unless desc.has_zp. prepare_quantization may reorder scale/zp to byfx.
             static const std::vector<format> supported_quant_fmts = {format::bfyx, format::byfx};
             std::vector<size_t> quant_param_indices = {gather_matmul::BGMInputIdx::WEIGHT_SCALE};
