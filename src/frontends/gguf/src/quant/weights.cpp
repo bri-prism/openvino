@@ -206,13 +206,41 @@ std::shared_ptr<ov::Node> make_compressed(const WeightTensors& tensors, ov::elem
         std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{orig_shape.size()}, orig_shape);
 
     if (et == ov::element::u1) {
+        // Binary value (2b - 1) * s written as the standard decompression (b - 0.5) * (2s): a scalar zero point
+        // and per-group scales, so plugins see an ordinary u1 compressed weight. Doubling a scale is exact.
         const auto precision = tensors.scales.get_element_type();
-        auto bits = std::make_shared<ov::op::v0::Convert>(weights_node, precision);
-        auto doubled = std::make_shared<ov::op::v1::Multiply>(bits, ov::op::v0::Constant::create(precision, {}, {2}));
-        auto signs = std::make_shared<ov::op::v1::Subtract>(doubled, ov::op::v0::Constant::create(precision, {}, {1}));
-        auto scaled = std::make_shared<ov::op::v1::Multiply>(signs, scales_node);
-        auto reshaped = std::make_shared<ov::op::v1::Reshape>(scaled, final_shape_node, false);
-        return std::make_shared<ov::op::v0::Convert>(reshaped, ov::element::f32);
+        ov::Tensor doubled(precision, tensors.scales.get_shape());
+        const size_t n = tensors.scales.get_size();
+        if (precision == ov::element::f16) {
+            const auto* src = tensors.scales.data<const ov::float16>();
+            auto* dst = doubled.data<ov::float16>();
+            for (size_t i = 0; i < n; ++i) {
+                dst[i] = ov::float16(static_cast<float>(src[i]) * 2.0f);
+            }
+        } else if (precision == ov::element::bf16) {
+            const auto* src = tensors.scales.data<const ov::bfloat16>();
+            auto* dst = doubled.data<ov::bfloat16>();
+            for (size_t i = 0; i < n; ++i) {
+                dst[i] = ov::bfloat16(static_cast<float>(src[i]) * 2.0f);
+            }
+        } else {
+            OPENVINO_ASSERT(precision == ov::element::f32, "[GGUF] u1 weights: unexpected scale type ", precision);
+            const auto* src = tensors.scales.data<const float>();
+            auto* dst = doubled.data<float>();
+            for (size_t i = 0; i < n; ++i) {
+                dst[i] = src[i] * 2.0f;
+            }
+        }
+        auto scales2 = make_shared_constant(precision, scale_shape, doubled);
+        auto half_zp = ov::op::v0::Constant::create(precision, {}, {0.5f});
+        const auto dequant = ov::decomposition::low_precision_dequantize(weights_node->output(0),
+                                                                         scales2->output(0),
+                                                                         half_zp->output(0),
+                                                                         final_shape_node->output(0));
+        if (dequant.get_element_type() == ov::element::f32) {
+            return dequant.get_node_shared_ptr();
+        }
+        return std::make_shared<ov::op::v0::Convert>(dequant, ov::element::f32);
     }
 
     if (explicit_f32) {
