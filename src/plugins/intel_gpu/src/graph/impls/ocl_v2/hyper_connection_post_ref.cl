@@ -11,8 +11,8 @@ KERNEL(hyper_connection_post_ref)
  const __global INPUT2_TYPE* post,
  const __global INPUT3_TYPE* comb,
  __global OUTPUT_TYPE* out) {
-    const int e = get_global_id(0);
-    const int r = get_global_id(1);
+    const size_t e = get_global_id(0);  // size_t: rows * HC_N * HC_E can exceed INT_MAX on long prefills
+    const size_t r = get_global_id(1);
     float rv[HC_N];
     for (int s = 0; s < HC_N; s++)
         rv[s] = convert_float(res[(r * HC_N + s) * HC_E + e]);
