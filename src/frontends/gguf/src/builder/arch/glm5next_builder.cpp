@@ -397,14 +397,11 @@ private:
     // into a growing state. Returns the whole cache as [Tc, width].
     // The same cache in the [1, heads = 1, Tc, width] layout SparseAttention takes: MakeStateful grows it along
     // axis 2 with Concat(past, current), the form PagedSparseAttentionFusion matches.
-    Out cache_rows_bhsd(int il, const std::string& kind, const std::string& rows, int64_t width) {
+    // rows_b1t: this call's rows as [B, 1, T, width] (B = 1 except after SDPAToPagedAttention, where B = tokens).
+    Out cache_rows_bhsd(int il, const std::string& kind, const Out& rows_b1t, int64_t width) {
         const std::string c = "cache_" + kind + "_l" + std::to_string(il);
         m_emit.add_input(c, f32, ps({1, 1, D, width}));
-        auto r = m_emit.add_op("GGML_OP_RESHAPE",
-                               c + "_rows",
-                               {rows},
-                               6,
-                               {{"reshape_target", std::vector<int64_t>{1, 1, -1, width}}, {"special_zero", false}});
+        const auto r = reg(c + "_rows", rows_b1t);
         auto written = m_emit.add_op("GGML_OP_SET_ROWS", c + "_w", {r, "inp_kv_idx", c});
         m_emit.graph()->model_output_names.push_back(written);
         return val(written);
@@ -429,24 +426,55 @@ private:
     // top blocks, SparseAttention attends to them plus the incomplete tail over the latent cache (k = v = latent).
     // CB conversion turns these into PagedQSAIndexer + PagedSparseAttention (FuseQSAIndexer,
     // PagedSparseAttentionFusion).
+    // (B, T) of this call, from the positions: [1, 1, 1, T] as built, [B, 1, 1, T] after adapt_to_genai, and
+    // [tokens, 1, 1, 1] after SDPAToPagedAttention. The builder's activations fold B * T into one row axis; the
+    // attention ops need B and T apart so that the paged fusions see tokens on the batch axis.
+    Out batch_tokens() {
+        auto s = std::make_shared<ov::op::v3::ShapeOf>(val("inp_pos"), ov::element::i64);
+        return std::make_shared<ov::op::v8::Gather>(s, ci64({0, 3}), ci64({0}));
+    }
+    // rows [.., B * T, w...] -> [B, T, tail...] (or [B, tail0, T, tail1...] with t_second)
+    Out to_bt(const Out& rows, const std::vector<int64_t>& tail, bool t_second = false) {
+        auto bt = batch_tokens();
+        auto b = std::make_shared<ov::op::v8::Gather>(bt, ci64({0}), ci64({0}));
+        auto t = std::make_shared<ov::op::v8::Gather>(bt, ci64({1}), ci64({0}));
+        ov::OutputVector parts{b};
+        if (t_second) {
+            parts.push_back(ci64({tail[0]}));
+            parts.push_back(t);
+            for (size_t i = 1; i < tail.size(); i++) parts.push_back(ci64({tail[i]}));
+        } else {
+            parts.push_back(t);
+            for (auto d : tail) parts.push_back(ci64({d}));
+        }
+        return std::make_shared<ov::op::v1::Reshape>(rows, std::make_shared<ov::op::v0::Concat>(parts, 0), false);
+    }
+
+    // [H, B*T, L] -> [H, B, T, L]
+    Out to_bt_heads(const Out& x, int64_t H, int64_t L) {
+        auto bt = batch_tokens();
+        return std::make_shared<ov::op::v1::Reshape>(
+            x, std::make_shared<ov::op::v0::Concat>(ov::OutputVector{ci64({H}), bt, ci64({L})}, 0), false);
+    }
+
     std::string mla_public_dsa(int il, const std::string& x, const std::string& qr, const Out& q_abs, const Out& C) {
         const std::string p = "blk." + std::to_string(il) + ".";
         const int64_t H = m_n_head, Dh = m_hd_mla, Dv = m_hd_v_mla, L = m_kv_lora;
         const int64_t R = m_kpool, Di = m_idx_d, Hi = m_idx_h;
         auto& graph = *m_emit.graph();
 
-        auto iq = reshape(val(mm(p + "indexer.attn_q_b.weight", qr, p + "indexer_q")), {1, -1, Hi, Di});
-        auto q_idx = transpose(iq, {0, 2, 1, 3});  // [1, Hi, T, Di]
+        auto iq = to_bt(val(mm(p + "indexer.attn_q_b.weight", qr, p + "indexer_q")), {Hi, Di});  // [B, T, Hi, Di]
+        auto q_idx = transpose(iq, {0, 2, 1, 3});  // [B, Hi, T, Di]
         auto ik = m_emit.add_op("GGML_OP_NORM", p + "indexer_k_ln", {mm(p + "indexer.attn_k.weight", x, p + "indexer_k_lin")}, 0,
                                 {{"eps", m_ln_eps}});
         Out ikn = std::make_shared<ov::op::v1::Add>(
             std::make_shared<ov::op::v1::Multiply>(val(ik), reshape(weight(p + "indexer.k_norm.weight"), {Di})),
             reshape(weight(p + "indexer.k_norm.bias"), {Di}));
         auto ig = val(mm(p + "indexer_compressor_gate.weight", x, p + "indexer_gate"));
-        auto raw = reshape(std::make_shared<ov::op::v0::Concat>(ov::OutputVector{ikn, ig}, -1), {1, -1, 2 * Di});
-        auto wts = reshape(std::make_shared<ov::op::v1::Multiply>(val(mm(p + "indexer.proj.weight", x, p + "indexer_w")),
-                                                                  cf32(1.0f / std::sqrt(static_cast<float>(Di * Hi)))),
-                           {1, -1, Hi});
+        auto raw = to_bt(std::make_shared<ov::op::v0::Concat>(ov::OutputVector{ikn, ig}, -1), {2 * Di});  // [B, T, 2Di]
+        auto wts = to_bt(std::make_shared<ov::op::v1::Multiply>(val(mm(p + "indexer.proj.weight", x, p + "indexer_w")),
+                                                                cf32(1.0f / std::sqrt(static_cast<float>(Di * Hi)))),
+                         {Hi});  // [B, T, Hi]
         // key_length: tokens in the cache after this call = max position + 1
         auto pos = std::make_shared<ov::op::v0::Convert>(reshape(val("inp_pos"), {-1}), i32);
         auto key_length = std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::ReduceMax>(pos, ci64({0}), true),
@@ -471,12 +499,13 @@ private:
 
         auto sai = std::make_shared<ov::op::v17::SparseAttentionIndexer>(ov::OutputVector{q_idx, prep->output(0), key_length, wts},
                                                                          R, m_idx_topk, 1);
-        auto q4 = reshape(q_abs, {1, H, -1, L});
-        const auto& kv = C;  // [1, 1, Tc, L], k = v = latent
+        // q_abs [H, B*T, L] -> [B, H, T, L]
+        auto q4 = transpose(to_bt_heads(q_abs, H, L), {1, 0, 2, 3});
+        const auto& kv = C;  // [B, 1, Tc, L], k = v = latent
         auto scale = cf32(1.0f / std::sqrt(static_cast<float>(Dh)));
         auto att = std::make_shared<ov::op::v17::SparseAttention>(
             ov::OutputVector{q4, kv, kv, sai->output(0), sai->output(1), key_length, reshape(scale, {1})}, R, 1, true);
-        auto o_lat = reshape(att, {H, -1, L});  // [H, T, L]
+        auto o_lat = reshape(transpose(att, {1, 0, 2, 3}), {H, -1, L});  // [B, H, T, L] -> [H, B*T, L]
         auto wv_b = reshape(weight(p + "attn_v_b.weight"), {H, Dv, L});
         auto o = std::make_shared<ov::op::v0::MatMul>(o_lat, wv_b, false, true);  // [H, T, Dv]
         const auto merged = reg(p + "kqv_out", reshape(transpose(o, {1, 0, 2}), {1, 1, -1, H * Dv}));
@@ -491,7 +520,8 @@ private:
         auto q = transpose(reshape(val(mm(p + "attn_q_b.weight", qr, p + "q")), {-1, H, Dh}), {1, 0, 2});  // [H, T, Dh]
         auto lat = blocks::rms_norm(m_emit, mm(p + "attn_kv_a_mqa.weight", x, p + "kv_a"), p + "attn_kv_a_norm.weight", p + "kv_cmpr", m_cfg.rms_eps);
         const bool public_dsa = env_flag("GLM5NEXT_PUBLIC_DSA");
-        const auto C = public_dsa ? cache_rows_bhsd(il, "k", lat, L) : cache_rows(il, "k", lat, L);  // [1,1,Tc,L] / [Tc, L]
+        const auto C = public_dsa ? cache_rows_bhsd(il, "k", to_bt(val(lat), {1, L}, true), L)
+                                  : cache_rows(il, "k", lat, L);  // [B,1,Tc,L] / [Tc, L]
 
         // absorb wk_b: q_abs[h] = q[h] wk_b[h]^T   (wk_b [H, L, Dh])
         auto wk_b = reshape(weight(p + "attn_k_b.weight"), {H, L, Dh});
