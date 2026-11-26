@@ -21,7 +21,7 @@ GGUFBlockDequant::GGUFBlockDequant(const Output<Node>& blocks, std::string block
 }
 
 size_t GGUFBlockDequant::block_bytes(const std::string& block_type) {
-    return block_type == "ptq1_0" ? 28 : 0;
+    return block_type == "ptq1_0" ? 28 : block_type == "q1_0" ? 18 : 0;
 }
 
 void GGUFBlockDequant::validate_and_infer_types() {
@@ -29,7 +29,7 @@ void GGUFBlockDequant::validate_and_infer_types() {
     NODE_VALIDATION_CHECK(this, get_input_size() == 1, "GGUFBlockDequant expects 1 input");
     const auto bytes = block_bytes(m_block_type);
     NODE_VALIDATION_CHECK(this, bytes != 0, "unsupported block_type ", m_block_type);
-    NODE_VALIDATION_CHECK(this, m_block_values == 128, "ptq1_0 blocks hold 128 values");
+    NODE_VALIDATION_CHECK(this, m_block_values == 128, "ptq1_0 and q1_0 blocks hold 128 values");
     NODE_VALIDATION_CHECK(this, m_k > 0 && m_k % m_block_values == 0, "k must be a positive multiple of block_values");
     const auto et = get_input_element_type(0);
     NODE_VALIDATION_CHECK(this, et.is_dynamic() || et == ov::element::u8, "blocks must be u8");
@@ -72,6 +72,21 @@ bool GGUFBlockDequant::evaluate(ov::TensorVector& outputs, const ov::TensorVecto
     const auto* src = static_cast<const uint8_t*>(in.data());
     auto* dst = outputs[0].data<ov::float16>();
     const size_t blocks = ov::shape_size(out_shape) / 128;
+    if (m_block_type == "q1_0") {
+        // 18-byte blocks: f16 scale d, then 128 sign bits, value j = bit (j % 8) of byte j / 8 (LSB first);
+        // value = (2b - 1) * d.
+        ov::parallel_for(blocks, [&](size_t b) {
+            const uint8_t* block = src + b * 18;
+            uint16_t d_bits;
+            std::memcpy(&d_bits, block, sizeof(d_bits));
+            const ov::float16 d = ov::float16::from_bits(d_bits);
+            const ov::float16 neg_d = ov::float16(-static_cast<float>(d));
+            ov::float16* o = dst + b * 128;
+            for (size_t j = 0; j < 128; ++j)
+                o[j] = (block[2 + j / 8] >> (j % 8)) & 1 ? d : neg_d;
+        });
+        return true;
+    }
     constexpr uint8_t powers[] = {1, 3, 9, 27, 81};
     ov::parallel_for(blocks, [&](size_t b) {
         const uint8_t* block = src + b * 28;

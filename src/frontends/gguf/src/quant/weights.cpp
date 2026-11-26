@@ -43,6 +43,7 @@
 #include "openvino/op/split.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
+#include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/util/common_util.hpp"
 #include "utils.hpp"
 
@@ -958,9 +959,21 @@ std::shared_ptr<ov::Node> make_weight_node(const ov::Tensor& data,
     return make_weight_node(tensors, qtype, name);
 }
 
-static bool raw_expert_blocks_enabled() {
+// OV_GGUF_RAW_BLOCKS=1 keeps PTQ1_0 and Q1_0 expert weights as raw blocks; =ptq1_0 or =q1_0 keeps only that type.
+// MoE expert tensors (ffn_{gate,up,down}_exps.weight); other rank-3 weights (MLA attn_k_b / attn_v_b) keep the decoded path.
+static bool is_expert_weight(const std::string& name) {
+    return name.find("_exps.") != std::string::npos;
+}
+
+static bool raw_expert_blocks_enabled(GgufTensorType type) {
     const char* v = std::getenv("OV_GGUF_RAW_BLOCKS");
-    return v && std::strcmp(v, "0") != 0;
+    if (!v || std::strcmp(v, "0") == 0)
+        return false;
+    if (std::strcmp(v, "ptq1_0") == 0)
+        return type == GGUF_TYPE_PTQ1_0;
+    if (std::strcmp(v, "q1_0") == 0)
+        return type == GGUF_TYPE_Q1_0;
+    return true;
 }
 
 ov::Shape mxfp4_packed_shape(const ov::Shape& shape) {
@@ -970,30 +983,44 @@ ov::Shape mxfp4_packed_shape(const ov::Shape& shape) {
 
 std::shared_ptr<ov::Node> make_weight_node(const GgufWeight& source) {
     const auto& shape = source.shape;
-    if (shape.size() > 2 && source.qtype == GGUF_TYPE_PTQ1_0 && raw_expert_blocks_enabled()) {
-        // Experts stay as the GGUF bytes (shared with the source, no copy); a plugin reads the 28-byte blocks
+    if (shape.size() > 2 && (source.qtype == GGUF_TYPE_PTQ1_0 || source.qtype == GGUF_TYPE_Q1_0) &&
+        is_expert_weight(source.source_name) && raw_expert_blocks_enabled(source.qtype)) {
+        // Experts stay as the GGUF blocks (28 bytes per 128 values for PTQ1_0, 18 for Q1_0); a plugin reads the blocks
         // directly, and GGUFBlockDequant's evaluate() covers everything else.
         const size_t k = shape.back();
-        OPENVINO_ASSERT(k % 128 == 0, "[GGUF] PTQ1_0 row length must be a multiple of 128");
+        const bool ternary = source.qtype == GGUF_TYPE_PTQ1_0;
+        const char* block_type = ternary ? "ptq1_0" : "q1_0";
+        OPENVINO_ASSERT(k % 128 == 0, "[GGUF] ", block_type, " row length must be a multiple of 128");
         ov::Shape raw_shape = shape;
-        raw_shape.back() = k / 128 * 28;
-        OPENVINO_ASSERT(source.data.get_byte_size() == ov::shape_size(raw_shape), "PTQ1_0 expert byte size mismatch");
-        ov::Tensor raw;
+        raw_shape.back() = k / 128 * (ternary ? 28 : 18);
+        OPENVINO_ASSERT(source.data.get_byte_size() == ov::shape_size(raw_shape), "[GGUF] ", block_type, " expert byte size mismatch");
         // By default the bytes are copied to page-aligned private memory: a view of the mapped file cannot be wrapped
         // by an integrated GPU (it copies it instead), so the copy moves the weights' commit from the device to the
-        // host and leaves the file pages evictable. OV_GGUF_RAW_COPY=0 keeps the view.
+        // host and leaves the file pages evictable. OV_GGUF_RAW_COPY=0 keeps a view of the file.
+        std::shared_ptr<ov::op::v0::Constant> blocks;
         const char* rc = std::getenv("OV_GGUF_RAW_COPY");
         if (rc && std::strcmp(rc, "0") == 0) {
-            raw = ov::Tensor(ov::element::u8, raw_shape, source.data.data());
-            raw = ov::Tensor(raw, std::make_shared<ov::Tensor>(source.data));
+            if (source.mapped) {
+                // The buffer carries the mapping's id and this tensor's offset, so a plugin with a weight-sharing
+                // context can wrap the mapped pages instead of copying them.
+                auto view = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(
+                    static_cast<char*>(const_cast<void*>(source.data.data())),
+                    source.data.get_byte_size(),
+                    source.mapped);
+                blocks = std::make_shared<ov::op::v0::Constant>(ov::element::u8, raw_shape, view);
+            } else {
+                ov::Tensor raw(ov::element::u8, raw_shape, source.data.data());
+                raw = ov::Tensor(raw, std::make_shared<ov::Tensor>(source.data));
+                blocks = std::make_shared<ov::op::v0::Constant>(raw);
+            }
         } else {
-            raw = make_weight_tensor(ov::element::u8, raw_shape);
+            auto raw = make_weight_tensor(ov::element::u8, raw_shape);
             std::memcpy(raw.data(), source.data.data(), raw.get_byte_size());
             evict_gguf_weight(source);  // the mapped source pages are not read again
+            blocks = std::make_shared<ov::op::v0::Constant>(raw);
         }
-        auto blocks = std::make_shared<ov::op::v0::Constant>(raw);
         auto dequant = std::make_shared<ov::op::internal::GGUFBlockDequant>(blocks,
-                                                                            "ptq1_0",
+                                                                            block_type,
                                                                             int64_t{128},
                                                                             static_cast<int64_t>(k));
         return std::make_shared<ov::op::v0::Convert>(dequant, ov::element::f32);

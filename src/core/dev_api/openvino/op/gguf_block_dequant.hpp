@@ -16,6 +16,8 @@ namespace ov::op::internal {
 /// Output: f16 [..., rows, k].
 /// block_type "ptq1_0": 28-byte blocks of 128 values; bytes 0..25 hold base-3 digits (5 per byte for bytes
 ///   0..23, 4 per byte for bytes 24..25), bytes 26..27 the f16 scale d. Value = (code - 1) * d, code in {0, 1, 2}.
+/// block_type "q1_0": 18-byte blocks of 128 values; bytes 0..1 the f16 scale d, then one bit per value, least
+///   significant bit first. Value = (2b - 1) * d.
 /// Not constant-folded: the point of the op is to keep the raw bytes as the constant.
 class OPENVINO_API GGUFBlockDequant : public ov::op::Op {
 public:
