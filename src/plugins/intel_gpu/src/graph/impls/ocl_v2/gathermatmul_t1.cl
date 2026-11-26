@@ -21,7 +21,17 @@
 #else
 #    define BLOCK_BYTES 13
 #endif
-#define ROW_BYTES (KB * BLOCK_BYTES)
+#if WEIGHTS_Q1RAW
+// GGUF Q1_0 blocks as stored: 18 bytes per 128 values (f16 d, then 128 bits, value j = bit j % 8 of byte j / 8), value
+// (2b - 1) * d = (b - 0.5) * 2d. Blocks are only 2-byte aligned: byte loads.
+#    define ROW_BYTES (K_SIZE / 128 * 18)
+#elif WEIGHTS_PTQ1
+// GGUF PTQ1_0 blocks as stored: 28 bytes per 128 values (26 bytes of base-3 digits, then the f16 scale), zero point 1.
+#    define ROW_BYTES (K_SIZE / 128 * 28)
+#else
+#    define ROW_BYTES (KB * BLOCK_BYTES)
+#endif
+#define RAW_BLOCKS (WEIGHTS_Q1RAW || WEIGHTS_PTQ1)
 
 #if SCALES_FP8
 // FP8 E4M3 scale byte c: ((c & 0x80) << 8) | ((c & 0x7F) << 7) is exactly value / 256 as a half for every non-NaN
@@ -109,7 +119,27 @@ KERNEL(gathermatmul_t1)(OPTIONAL_SHAPE_INFO_ARG
 // the accumulators of the two groups. Result per group: (dot - zp * sum(x_int8)) * x_scale * w_scale.
 #define G WEI_GROUP_SIZE
 #define NG (K_SIZE / G)
-#if WEIGHTS_U1
+#if WEIGHTS_Q1RAW
+#    define UNIT_VALUES G
+#    define UNIT_UINTS (G / 32)
+#    define DIGITS 8
+#    if GEMV_MUTATE
+#        define ZP_F 0.95f
+#    else
+#        define ZP_F 0.5f
+#    endif
+#elif WEIGHTS_PTQ1
+// a unit is two blocks (14 uints), so the lane partition and the group order are those of the t1 units
+#    define UNIT_VALUES 256
+#    define UNIT_UINTS 14
+#    define DIGITS 5
+#    if GEMV_MUTATE
+#        define ZP_F 0.95f
+#    else
+#        define ZP_F 1.0f
+#    endif
+#    define GROUPS_PER_UNIT 2
+#elif WEIGHTS_U1
 #    define UNIT_VALUES G
 #    define UNIT_UINTS (G / 32)
 #    define DIGITS 8
@@ -146,7 +176,9 @@ KERNEL(gathermatmul_t1)(OPTIONAL_SHAPE_INFO_ARG
                         const __global uchar* weights,
                         __global half* out_ptr,
                         const __global int* indices,
+#if !RAW_BLOCKS
                         const __global SCALE_T* scales,
+#endif
                         int n_tokens,
                         int n_act,
                         int top_k) {
@@ -189,8 +221,18 @@ KERNEL(gathermatmul_t1)(OPTIONAL_SHAPE_INFO_ARG
         uint packed = 0;
         unroll_for(uint t = 0; t < 4; ++t) {
             const uint b = (r % UNIT_UINTS) * 4 + t;
-#if WEIGHTS_U1
+#if WEIGHTS_U1 || WEIGHTS_Q1RAW
+            // u1: bit 7 - k of byte b, most significant first; raw Q1_0: bit k of byte b, least significant first.
+            // Either way that bit is value 8 b + k.
             const uint vi = unit * UNIT_VALUES + 64 * (b / 8) + 8 * (b % 8) + k;
+#elif WEIGHTS_PTQ1
+            // byte bb of a block, digit k (most significant first): value 16 k + bb (bb < 16), 80 + 8 k + (bb - 16)
+            // (bb < 24), 120 + 2 k + (bb - 24) (bb = 24, 25; k < 4); the scale bytes and the fifth digit of bytes 24, 25
+            // hold no value and get a zero activation.
+            const uint bb = b % 28;
+            const int pv = bb < 16 ? (int)(16 * k + bb) : (bb < 24 ? (int)(80 + 8 * k + (bb - 16)) : ((bb < 26 && k < 4) ? (int)(120 + 2 * k + (bb - 24)) : -1));
+            const uint vi = unit * UNIT_VALUES + 128 * (b / 28) + (uint)max(pv, 0);
+            if (pv >= 0)
 #else
             const uint pos = 5 * (b % 13) + k;
             const uint vi = unit * UNIT_VALUES + 64 * (b / 13) + pos;
@@ -209,11 +251,54 @@ KERNEL(gathermatmul_t1)(OPTIONAL_SHAPE_INFO_ARG
         const uint n_raw = ((get_group_id(1) * ROW_ITERS + it) * WG_SG + sg) * ROWS_PER_SG + row_in_sg;
         const uint n = min(n_raw, (uint)N_SIZE - 1);
         const __global uint* w = (const __global uint*)(weights + ((size_t)expert * N_SIZE + n) * ROW_BYTES);
+#if !RAW_BLOCKS
         const __global SCALE_T* s = scales + (size_t)expert * NG * N_SIZE + n;
+#endif
         float acc = 0.0f;
         for (uint p = ul; p < UNITS; p += LANES_PER_ROW) {
             const __local uint* xp = xq + p * XQ_UNIT;
-#if WEIGHTS_U1
+#if WEIGHTS_Q1RAW
+            // Block p starts at byte 18 p of a 4-byte aligned row (K / 128 is even): aligned for even p, 2 bytes past an
+            // aligned address for odd p. Five aligned uints from byte 18 p - 2 * (p & 1) cover the block either way:
+            // even p: the scale is the low half of u[0] and bit word i is (u[i] >> 16) | (u[i + 1] << 16);
+            // odd p: u[0] is the previous block's last two bytes and the scale, and bit word i is u[i + 1].
+            const uint odd = p & 1u;
+            const __global uint* wu = (const __global uint*)((const __global uchar*)w + (size_t)p * 18 - 2 * odd);
+            uint u[5];
+            unroll_for(uint i = 0; i < 5; ++i) u[i] = wu[i];
+            const float ws = 2.0f * (float)as_half((ushort)(odd ? (u[0] >> 16) : (u[0] & 0xFFFFu)));
+            uint wa[4];
+            unroll_for(uint i = 0; i < 4; ++i) wa[i] = odd ? u[i + 1] : ((u[i] >> 16) | (u[i + 1] << 16));
+            int d = 0;
+            unroll_for(uint k = 0; k < 8; ++k) {
+                unroll_for(uint i = 0; i < 4; ++i) d = DP4A_US((wa[i] >> k) & 0x01010101u, xp[k * 4 + i], d);
+            }
+            acc = fma(((float)d - ZP_F * (float)xsum[p]) * xs[p], ws, acc);
+#elif WEIGHTS_PTQ1
+            unroll_for(uint bi = 0; bi < 2; ++bi) {
+                const __global uint* wb = w + ((size_t)p * 2 + bi) * 7;
+                uint lo[7], hi[7];
+                unroll_for(uint i = 0; i < 7; ++i) {
+                    const uint v = wb[i];
+                    lo[i] = v & 0x00FF00FFu;
+                    hi[i] = (v >> 8) & 0x00FF00FFu;
+                }
+                const float ws = (float)as_half((ushort)(wb[6] >> 16));
+                int d = 0;
+                unroll_for(uint k = 0; k < 5; ++k) {
+                    unroll_for(uint i = 0; i < 7; ++i) {
+                        const uint tl = lo[i] * 3u;
+                        const uint th = hi[i] * 3u;
+                        lo[i] = tl & 0x00FF00FFu;
+                        hi[i] = th & 0x00FF00FFu;
+                        const uint dg = ((tl >> 8) & 0x00030003u) | (((th >> 8) & 0x00030003u) << 8);
+                        d = DP4A_US(dg, xp[k * 14 + bi * 7 + i], d);  // activations are 0 where the byte holds no value
+                    }
+                }
+                const uint g = p * 2 + bi;
+                acc = fma(((float)d - ZP_F * (float)xsum[g]) * xs[g], ws, acc);
+            }
+#elif WEIGHTS_U1
             uint wv[UNIT_UINTS];
             unroll_for(uint i = 0; i < UNIT_UINTS; ++i) wv[i] = w[p * UNIT_UINTS + i];
             int d = 0;
