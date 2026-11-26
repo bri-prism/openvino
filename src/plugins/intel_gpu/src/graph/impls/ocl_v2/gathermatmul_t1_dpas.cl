@@ -28,6 +28,9 @@
 // Weights: [E, N, K / 64 * 13] (t1) or [E, N, K / 8] (u1) bytes; scales [E, K / 128, N] (f16, or FP8 E4M3 bytes).
 
 #define SIMD 16
+// One quantizer for both stages: STAGE 5 sums the codes into XSUM, STAGE 6 packs the same codes for DPAS, so they
+// must round identically (same expression, x * (1 / scale) round-to-nearest-even, clamped to the int8 range used).
+#define QUANT_A(x, scale) clamp(convert_int_rte((float)(x) * (1.f / (scale))), -127, 127)
 #define G 128
 #define NG (K_SIZE / G)
 #if WEIGHTS_PTQ1
@@ -219,10 +222,10 @@ KERNEL(gathermatmul_t1_dpas)(const __global half* X,
     for (uint i = lane; i < G; i += SIMD)
         mx = fmax(mx, fabs((float)a[i]));
     mx = sub_group_reduce_max(mx);
-    const float sc = mx > 0.f ? mx / 127.f : 1.f, inv = 1.f / sc;
+    const float sc = mx > 0.f ? mx / 127.f : 1.f;
     int q = 0;
     for (uint i = lane; i < G; i += SIMD)
-        q += convert_int_rte((float)a[i] * inv);
+        q += QUANT_A(a[i], sc);
     q = sub_group_reduce_add(q);
     if (lane == 0) {
         XS[(size_t)r * NG + g] = sc;
@@ -260,13 +263,13 @@ KERNEL(gathermatmul_t1_dpas)(const __global half* X,
             const int pv = mask != 0u ? FUNC_CALL(ptq1_value)(n, i * 4 + t) : -1;
             if (pv >= 0) {
                 const uint vi = unit * UNIT_VALUES + pv;
-                v = convert_int_rte((float)a[vi] / XS[row * NG + vi / G]);
+                v = QUANT_A(a[vi], XS[row * NG + vi / G]);
             }
 #elif WEIGHTS_U1 || WEIGHTS_Q1RAW
             const uint k = (c * 8 + j) / 4, i = (c * 8 + j) % 4;
             const uint b = i * 4 + t;
             const uint vi = unit * UNIT_VALUES + 64 * (b / 8) + 8 * (b % 8) + k;
-            v = convert_int_rte((float)a[vi] / XS[row * NG + vi / G]);
+            v = QUANT_A(a[vi], XS[row * NG + vi / G]);
 #else
             int k, i;
             uint mask;
@@ -274,7 +277,7 @@ KERNEL(gathermatmul_t1_dpas)(const __global half* X,
             const uint b = i * 4 + t, p = 5 * (b % 13) + k;
             if (mask != 0u && p < 64) {
                 const uint vi = unit * UNIT_VALUES + 64 * (b / 13) + p;
-                v = convert_int_rte((float)a[vi] / XS[row * NG + vi / G]);
+                v = QUANT_A(a[vi], XS[row * NG + vi / G]);
             }
 #endif
             out |= (ushort)((v & 0xFF) << (8 * h));
@@ -409,6 +412,7 @@ KERNEL(gathermatmul_t1_dpas)(const __global ushort* XD,
 #endif
 
 #undef SRC_ROW
+#undef QUANT_A
 #undef SIMD
 #undef G
 #undef NG
