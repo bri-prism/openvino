@@ -176,7 +176,12 @@ public:
         auto cat = reg(p + "mtp_cat", std::make_shared<ov::op::v0::Concat>(ov::OutputVector{val(e), val(hn)}, -1));
         const auto cur0 = mm(p + "nextn.eh_proj.weight", cat, p + "mtp_eh_proj");
         auto x = blocks::rms_norm(m_emit, cur0, p + "attn_norm.weight", p + "attn_norm", m_cfg.rms_eps);
-        const auto sub = mla(il, x);
+        // The attention output comes back as [1, 1, T, D]; the eh_proj residual keeps the inputs' layout, [T, 1, 1, D]
+        // after SDPAToPagedAttention. Take the residual's live shape, or the Add broadcasts to [T, 1, T, D] when paged.
+        const auto sub = reg(p + "mtp_attn_out",
+                             std::make_shared<ov::op::v1::Reshape>(val(mla(il, x)),
+                                                                   std::make_shared<ov::op::v3::ShapeOf>(val(cur0), ov::element::i64),
+                                                                   false));
         auto ffn_inp = m_emit.add_op("GGML_OP_ADD", p + "mtp_ffn_inp", {sub, cur0});
         x = blocks::rms_norm(m_emit, ffn_inp, p + "ffn_norm.weight", p + "ffn_norm", m_cfg.rms_eps);
         const auto ffn = blocks::moe_ffn(m_emit, m_cfg, p, x);
