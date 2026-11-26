@@ -7,6 +7,10 @@
 // (https://github.com/ggml-org/ggml/blob/master/docs/gguf.md). No llama.cpp / ggml
 // dependency.
 
+#ifdef _WIN32
+#include <malloc.h>
+#endif
+#include <cstdlib>
 #include "gguf.hpp"
 
 #include <algorithm>
@@ -374,11 +378,44 @@ GgufWeight::GgufWeight(const ov::Tensor& tensor) : data(tensor), shape(tensor.ge
     OPENVINO_THROW("Unsupported generated GGUF weight element type ", tensor.get_element_type());
 }
 
+namespace {
+// Page-aligned storage for decoded weights: an integrated-GPU plugin can then wrap the host memory as a device buffer
+// (zero copy) instead of copying it, so the weights are not held twice while the model compiles.
+struct PageAlignedAllocator {
+    static constexpr size_t kPage = 4096;
+    void* allocate(size_t bytes, size_t) {
+        const size_t n = (bytes + kPage - 1) / kPage * kPage;
+#ifdef _WIN32
+        return _aligned_malloc(n ? n : kPage, kPage);
+#else
+        return std::aligned_alloc(kPage, n ? n : kPage);
+#endif
+    }
+    void deallocate(void* p, size_t, size_t) noexcept {
+#ifdef _WIN32
+        _aligned_free(p);
+#else
+        std::free(p);
+#endif
+    }
+    bool is_equal(const PageAlignedAllocator&) const {
+        return true;
+    }
+};
+}  // namespace
+
+ov::Tensor make_weight_tensor(const ov::element::Type& type, const ov::Shape& shape) {
+    if (ov::shape_size(shape) * type.bitwidth() / 8 >= (1u << 20)) {
+        return ov::Tensor(type, shape, ov::Allocator(PageAlignedAllocator{}));
+    }
+    return ov::Tensor(type, shape);
+}
+
 WeightTensors allocate_gguf_weight(const GgufWeight& source, const ov::Shape& shape) {
     WeightTensors result;
     const auto layout = quant_layout(source.qtype, source.source_name);
     if (!layout) {
-        result.weight = ov::Tensor(source.data.get_element_type(), shape);
+        result.weight = make_weight_tensor(source.data.get_element_type(), shape);
         return result;
     }
     OPENVINO_ASSERT(!shape.empty() && shape.back() % layout->group_size == 0 && shape.back() % layout->weight_div == 0,
@@ -388,8 +425,8 @@ WeightTensors allocate_gguf_weight(const GgufWeight& source, const ov::Shape& sh
     weight_shape.back() /= layout->weight_div;
     auto scale_shape = shape;
     scale_shape.back() /= layout->group_size;
-    result.weight = ov::Tensor(layout->weight_type, weight_shape);
-    result.scales = ov::Tensor(layout->scale_type, scale_shape);
+    result.weight = make_weight_tensor(layout->weight_type, weight_shape);
+    result.scales = make_weight_tensor(layout->scale_type, scale_shape);
     if (layout->asymmetric)
         result.zero_point = ov::Tensor(gguf_zero_point_type(source.source_name, source.qtype), scale_shape);
     return result;

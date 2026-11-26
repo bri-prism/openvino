@@ -978,8 +978,19 @@ std::shared_ptr<ov::Node> make_weight_node(const GgufWeight& source) {
         ov::Shape raw_shape = shape;
         raw_shape.back() = k / 128 * 28;
         OPENVINO_ASSERT(source.data.get_byte_size() == ov::shape_size(raw_shape), "PTQ1_0 expert byte size mismatch");
-        ov::Tensor raw(ov::element::u8, raw_shape, source.data.data());
-        raw = ov::Tensor(raw, std::make_shared<ov::Tensor>(source.data));
+        ov::Tensor raw;
+        // By default the bytes are copied to page-aligned private memory: a view of the mapped file cannot be wrapped
+        // by an integrated GPU (it copies it instead), so the copy moves the weights' commit from the device to the
+        // host and leaves the file pages evictable. OV_GGUF_RAW_COPY=0 keeps the view.
+        const char* rc = std::getenv("OV_GGUF_RAW_COPY");
+        if (rc && std::strcmp(rc, "0") == 0) {
+            raw = ov::Tensor(ov::element::u8, raw_shape, source.data.data());
+            raw = ov::Tensor(raw, std::make_shared<ov::Tensor>(source.data));
+        } else {
+            raw = make_weight_tensor(ov::element::u8, raw_shape);
+            std::memcpy(raw.data(), source.data.data(), raw.get_byte_size());
+            evict_gguf_weight(source);  // the mapped source pages are not read again
+        }
         auto blocks = std::make_shared<ov::op::v0::Constant>(raw);
         auto dequant = std::make_shared<ov::op::internal::GGUFBlockDequant>(blocks,
                                                                             "ptq1_0",
