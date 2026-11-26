@@ -47,6 +47,9 @@ struct gather_matmul : public primitive_base<gather_matmul> {
     // GGUF PTQ1_0 blocks read as stored: WEIGHT is u8 [n_all_experts, N, K / 128 * 28], each 128 values of a row a
     // 28-byte block (26 bytes of base-3 digits, then the f16 scale). No WEIGHT_SCALE input. t1_k is the logical K.
     bool weights_ptq1 = false;
+    // GGUF Q1_0 blocks read as stored: WEIGHT is u8 [n_all_experts, N, K / 128 * 18], each block the f16 scale d, then
+    // 128 bits, least significant first, value (2b - 1) * d. No WEIGHT_SCALE input. t1_k is the logical K.
+    bool weights_q1raw = false;
 
     size_t hash() const override {
         size_t seed = primitive::hash();
@@ -59,6 +62,7 @@ struct gather_matmul : public primitive_base<gather_matmul> {
         seed = hash_combine(seed, u1_zp);
         seed = hash_combine(seed, scales_fp8);
         seed = hash_combine(seed, weights_ptq1);
+        seed = hash_combine(seed, weights_q1raw);
         return seed;
     }
 
@@ -69,7 +73,8 @@ struct gather_matmul : public primitive_base<gather_matmul> {
         auto rhs_casted = downcast<const gather_matmul>(rhs);
         return has_bias == rhs_casted.has_bias && has_zp == rhs_casted.has_zp && n_activated_experts == rhs_casted.n_activated_experts &&
                weights_t1 == rhs_casted.weights_t1 && t1_k == rhs_casted.t1_k && weights_u1 == rhs_casted.weights_u1 &&
-               u1_zp == rhs_casted.u1_zp && scales_fp8 == rhs_casted.scales_fp8 && weights_ptq1 == rhs_casted.weights_ptq1;
+               u1_zp == rhs_casted.u1_zp && scales_fp8 == rhs_casted.scales_fp8 && weights_ptq1 == rhs_casted.weights_ptq1 &&
+               weights_q1raw == rhs_casted.weights_q1raw;
     }
 
     void save(BinaryOutputBuffer& ob) const override {
@@ -83,6 +88,7 @@ struct gather_matmul : public primitive_base<gather_matmul> {
         ob << u1_zp;
         ob << scales_fp8;
         ob << weights_ptq1;
+        ob << weights_q1raw;
     }
 
     void load(BinaryInputBuffer& ib) override {
@@ -96,6 +102,7 @@ struct gather_matmul : public primitive_base<gather_matmul> {
         ib >> u1_zp;
         ib >> scales_fp8;
         ib >> weights_ptq1;
+        ib >> weights_q1raw;
     }
 };
 }  // namespace cldnn

@@ -152,7 +152,7 @@ public:
                          (long long)d->t1_k, params.get_input_layout(gather_matmul::BGMInputIdx::WEIGHT).to_short_string().c_str(),
                          params.input_layouts.size(), (d->weights_t1 || d->weights_u1) ? (int)gathermatmul_t1_dpas_supported(params) : -1);
         }
-        if (params.typed_desc<gather_matmul>()->weights_ptq1) {
+        if (params.typed_desc<gather_matmul>()->weights_ptq1 || params.typed_desc<gather_matmul>()->weights_q1raw) {
             for (auto& st : t1d) {
                 add_stage(st, params);
             }
@@ -207,7 +207,7 @@ public:
         size_t n_tokens = input_shape[1];
         size_t top_k = indices_shape[1];
         const auto desc = params.typed_desc<gather_matmul>();
-        const bool packed_lowbit = desc->weights_t1 || desc->weights_u1 || desc->weights_ptq1;  // packed bytes; K is t1_k
+        const bool packed_lowbit = desc->weights_t1 || desc->weights_u1 || desc->weights_ptq1 || desc->weights_q1raw;  // packed bytes; K is t1_k
         size_t k = packed_lowbit ? static_cast<size_t>(desc->t1_k)
                                  : (weight_shape.size() == 4 ? weight_shape[2] * weight_shape[3] : weight_shape[2]);
         size_t n_all_experts = weight_shape[0];
@@ -291,10 +291,13 @@ public:
     [[nodiscard]] event::ptr execute(const std::vector<event::ptr>& events, primitive_inst& instance) override {
         if (instance.get_impl_params()->typed_desc<gather_matmul>()->weights_t1 ||
             instance.get_impl_params()->typed_desc<gather_matmul>()->weights_u1 ||
-            instance.get_impl_params()->typed_desc<gather_matmul>()->weights_ptq1) {
+            instance.get_impl_params()->typed_desc<gather_matmul>()->weights_ptq1 ||
+            instance.get_impl_params()->typed_desc<gather_matmul>()->weights_q1raw) {
             update_rt_params(instance);
             auto* t1_rtp = static_cast<GatherMatmulRuntimeParams*>(m_rt_params.get());
-            const bool ptq1 = instance.get_impl_params()->typed_desc<gather_matmul>()->weights_ptq1;
+            // raw blocks have only the DPAS path
+            const bool ptq1 = instance.get_impl_params()->typed_desc<gather_matmul>()->weights_ptq1 ||
+                              instance.get_impl_params()->typed_desc<gather_matmul>()->weights_q1raw;
             if (has_stage(t1d[6]) && (ptq1 || static_cast<size_t>(t1_rtp->n_tokens) >= gathermatmul_t1_dpas_min_tokens())) {
                 GPU_DEBUG_TRACE_DETAIL << "GatherMatmul Execute t1/u1 DPAS prefill (n_tokens=" << t1_rtp->n_tokens << ")" << std::endl;
                 if (std::getenv("OV_GPU_GATHERMATMUL_T1_DPAS_TRACE")) {

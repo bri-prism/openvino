@@ -701,7 +701,7 @@ public:
                 src = src->get_input_node_shared_ptr(0);
             }
             const auto dq = ov::as_type_ptr<ov::op::internal::GGUFBlockDequant>(src);
-            if (!dq || dq->get_block_type() != "ptq1_0" || dq->get_block_values() != 128) {
+            if (!dq || (dq->get_block_type() != "ptq1_0" && dq->get_block_type() != "q1_0") || dq->get_block_values() != 128) {
                 continue;
             }
             const auto blocks = ov::as_type_ptr<ov::op::v0::Constant>(dq->get_input_node_shared_ptr(0));
@@ -711,7 +711,7 @@ public:
             ov::enable_keep_const_precision(blocks);
             ov::OutputVector args = node->input_values();
             args[1] = blocks->output(0);
-            auto raw = std::make_shared<ov::intel_gpu::op::GatherMatmulRaw>(args, dq->get_k());
+            auto raw = std::make_shared<ov::intel_gpu::op::GatherMatmulRaw>(args, dq->get_k(), dq->get_block_type() == "q1_0" ? 18 : 28);
             raw->set_friendly_name(node->get_friendly_name());
             ov::copy_runtime_info(node, raw);
             ov::replace_node(node, raw);
