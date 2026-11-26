@@ -23,6 +23,7 @@
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reduce_prod.hpp"
+#include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
@@ -208,9 +209,15 @@ ov::Output<ov::Node> translate_mul_mat_id_mxfp4_packed(ov::Output<ov::Node> expe
 //   expert_weights (as) : [n_expert, rows, cols]  (or reversed rank-4 [1, n_expert, rows, cols])
 //   activations (b)     : [.., T, cols] (gate/up, shared input) or [.., T, K, cols] (down)
 //   ids                 : [1, 1, T, K]
+// kt_in: activations are already GatherMatmul's [K, T, cols] (the output of an earlier kt_out call, passed
+// through elementwise ops); kt_out: return GatherMatmul's [K, T, rows] as is instead of the builder's
+// [1, T, K, rows]. Chaining gate/up (kt_out) -> activation -> down (kt_in, kt_out) skips the permutes around
+// every expert matmul of a MoE layer.
 ov::Output<ov::Node> translate_mul_mat_id_gathermatmul(ov::Output<ov::Node> expert_weights,
                                                        ov::Output<ov::Node> activations,
-                                                       ov::Output<ov::Node> ids) {
+                                                       ov::Output<ov::Node> ids,
+                                                       bool kt_in = false,
+                                                       bool kt_out = false) {
     // Normalize the expert weights to the rank-3 [n_expert, rows, cols] GatherMatmul expects. The
     // native builder surfaces them rank-3 already; the cgraph path surfaces them as a reversed
     // rank-4 [1, n_expert, rows, cols], so drop the leading unit batch dim.
@@ -254,7 +261,10 @@ ov::Output<ov::Node> translate_mul_mat_id_gathermatmul(ov::Output<ov::Node> expe
         K > 1 && bps.size() >= 2 && bps[bps.size() - 2].is_static() && bps[bps.size() - 2].get_length() == K;
     const bool has_k = has_k_axis && token_axis_matches;
     ov::Output<ov::Node> a;
-    if (has_k_axis && (activation_tokens.is_dynamic() != id_tokens.is_dynamic())) {
+    if (kt_in) {
+        OPENVINO_ASSERT(bps.size() == 3, "[GGUF] MUL_MAT_ID moe_kt_in expects [K, T, cols] activations");
+        a = b;
+    } else if (has_k_axis && (activation_tokens.is_dynamic() != id_tokens.is_dynamic())) {
         // Resolve mixed static/dynamic layouts at runtime without changing the usual dynamic down path.
         auto ids_shape = std::make_shared<ov::op::v3::ShapeOf>(ids_2d, ov::element::i64);
         auto tokens = gather_dims(ids_shape, {0});
@@ -296,6 +306,8 @@ ov::Output<ov::Node> translate_mul_mat_id_gathermatmul(ov::Output<ov::Node> expe
     // B stays in its (possibly compressed) precision so ConvertGatherMatmulToGatherMatmulCompressed
     // can pick up the decompression subgraph and keep the weights compressed.
     auto gmm = std::make_shared<ov::op::internal::GatherMatmul>(a, as, ids_2d);  // [K, T, rows]
+    if (kt_out)
+        return gmm;
 
     // [K, T, rows] -> [1, T, K, rows] (builder convention).
     const int64_t rows = as.get_partial_shape()[as.get_partial_shape().size() - 2].get_length();
@@ -364,6 +376,29 @@ ov::Output<ov::Node> translate_mul_mat_id_generic(ov::Output<ov::Node> expert_we
 
 }  // namespace
 
+// GGUF_MOE_COMBINE_KT: weighted sum over the K selected experts with the expert outputs in GatherMatmul's
+// [K, T, n] layout. weights is the builder's [1, T, K, 1]; the result is [1, 1, T, n], the same as the
+// MUL + TRANSPOSE + SUM_ROWS + RESHAPE it replaces, without permuting the [K, T, n] tensor.
+OutputVector translate_moe_combine_kt(const NodeContext& context) {
+    num_inputs_check(context, 2, 2);
+    auto experts = context.get_input(0);  // [K, T, n]
+    auto weights = context.get_input(1);  // [1, T, K, 1]
+    const auto& eps = experts.get_partial_shape();
+    OPENVINO_ASSERT(eps.rank().is_static() && eps.rank().get_length() == 3 && eps[0].is_static() && eps[2].is_static(),
+                    "[GGUF] GGUF_MOE_COMBINE_KT expects static K and n in [K, T, n]");
+    const int64_t K = eps[0].get_length();
+    const int64_t n = eps[2].get_length();
+    if (weights.get_element_type() != experts.get_element_type())
+        weights = std::make_shared<ov::op::v0::Convert>(weights, experts.get_element_type());
+    auto w_tk = std::make_shared<ov::op::v1::Reshape>(weights, const_i64({-1, K}), false);  // [T, K]
+    auto w_kt = std::make_shared<ov::op::v1::Transpose>(w_tk, const_i64({1, 0}));           // [K, T]
+    auto w_kt1 = std::make_shared<ov::op::v0::Unsqueeze>(w_kt, const_i64({2}));             // [K, T, 1]
+    auto weighted = std::make_shared<ov::op::v1::Multiply>(experts, w_kt1);
+    auto summed = std::make_shared<ov::op::v1::ReduceSum>(weighted, const_i64({0}), false);  // [T, n]
+    auto out = std::make_shared<ov::op::v1::Reshape>(summed, const_i64({1, 1, -1, n}), false);
+    return rename_outputs_with_suffix({out}, context.get_name());
+}
+
 // GGML_OP_MUL_MAT_ID: per-token MoE expert matmul. ids select which expert row of the weight
 // tensor each token uses; activations are gathered/broadcast accordingly and matmul'd. Dispatch:
 //   - packed MXFP4 experts -> on-graph dequant + per-expert matmul;
@@ -394,7 +429,12 @@ OutputVector translate_mul_mat_id(const NodeContext& context) {
         expert_weights.get_partial_shape().rank().get_length() == 5) {
         result = translate_mul_mat_id_mxfp4_packed(expert_weights, activations, safe_ids);
     } else if (ov::op::util::is_on_path<ov::op::v0::Constant, GGUFConstant>(expert_weights)) {
-        result = translate_mul_mat_id_gathermatmul(expert_weights, activations, safe_ids);
+        const bool kt_in = context.get_attribute<bool>("moe_kt_in", false);
+        const bool kt_out = context.get_attribute<bool>("moe_kt_out", false);
+        OPENVINO_ASSERT(!(kt_in || kt_out) || !valid_ids, "[GGUF] MUL_MAT_ID moe_kt needs non-negative expert ids");
+        result = translate_mul_mat_id_gathermatmul(expert_weights, activations, safe_ids, kt_in, kt_out);
+        if (kt_out)
+            return rename_outputs_with_suffix({std::move(result)}, context.get_name());
     } else {
         result = translate_mul_mat_id_generic(expert_weights, activations, safe_ids);
     }

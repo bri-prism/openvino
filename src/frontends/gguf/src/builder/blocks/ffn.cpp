@@ -5,7 +5,10 @@
 #include "builder/blocks/ffn.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <limits>
+#include <map>
+#include <string>
 
 #include "builder/blocks/common.hpp"
 
@@ -90,7 +93,16 @@ std::string swiglu_gate_up(GraphEmitter& e,
                            const std::string& glu_name,
                            bool has_bias,
                            float clamp) {
-    return gated_gate_up(e, "GGML_GLU_OP_SWIGLU", gate_w, up_w, ffn_norm, gate_name, up_name, glu_name, has_bias, clamp);
+    return gated_gate_up(e,
+                         "GGML_GLU_OP_SWIGLU",
+                         gate_w,
+                         up_w,
+                         ffn_norm,
+                         gate_name,
+                         up_name,
+                         glu_name,
+                         has_bias,
+                         clamp);
 }
 
 std::string geglu_ffn(GraphEmitter& e, const DecoderConfig& cfg, const std::string& p, const std::string& ffn_norm) {
@@ -217,6 +229,16 @@ std::string moe_ffn(GraphEmitter& e,
     // biases (ADD_ID gathers the selected experts' bias rows).
     e.add_weight(p + "ffn_down_exps.weight");
     const bool eb = cfg.has_moe_expert_bias;
+    // OV_GGUF_MOE_KT=1: keep the expert activations in GatherMatmul's [K, T, n] layout from gate/up through
+    // the activation and down, and combine there, instead of permuting to [1, T, K, n] around every expert
+    // matmul. Only for separate gate/up weights without expert biases or down scales (those ops index the
+    // builder layout).
+    const char* kt_env = std::getenv("OV_GGUF_MOE_KT");
+    const bool kt = kt_env && std::string(kt_env) != "0" && !eb && !e.has_weight(p + "ffn_gate_up_exps.weight") &&
+                    !e.has_weight(p + "ffn_down_exps.scale");
+    std::map<std::string, ov::Any> kt_out;
+    if (kt)
+        kt_out = {{"moe_kt_out", true}};
     std::string gate, up;
     if (e.has_weight(p + "ffn_gate_up_exps.weight")) {
         e.add_weight(p + "ffn_gate_up_exps.weight");
@@ -237,8 +259,9 @@ std::string moe_ffn(GraphEmitter& e,
     } else {
         e.add_weight(p + "ffn_gate_exps.weight");
         e.add_weight(p + "ffn_up_exps.weight");
-        gate = e.add_op("GGML_OP_MUL_MAT_ID", p + "moe_gate", {p + "ffn_gate_exps.weight", ffn_norm, selected});
-        up = e.add_op("GGML_OP_MUL_MAT_ID", p + "moe_up", {p + "ffn_up_exps.weight", ffn_norm, selected});
+        gate =
+            e.add_op("GGML_OP_MUL_MAT_ID", p + "moe_gate", {p + "ffn_gate_exps.weight", ffn_norm, selected}, 0, kt_out);
+        up = e.add_op("GGML_OP_MUL_MAT_ID", p + "moe_up", {p + "ffn_up_exps.weight", ffn_norm, selected}, 0, kt_out);
     }
     if (eb) {
         e.add_weight(p + "ffn_up_exps.bias");
@@ -265,7 +288,11 @@ std::string moe_ffn(GraphEmitter& e,
                        0,
                        {{"swapped", false}});
     }
-    auto experts = e.add_op("GGML_OP_MUL_MAT_ID", p + "moe_down", {p + "ffn_down_exps.weight", act, selected});
+    std::map<std::string, ov::Any> kt_down;
+    if (kt)
+        kt_down = {{"moe_kt_in", true}, {"moe_kt_out", true}};
+    auto experts =
+        e.add_op("GGML_OP_MUL_MAT_ID", p + "moe_down", {p + "ffn_down_exps.weight", act, selected}, 0, kt_down);
     if (eb) {
         e.add_weight(p + "ffn_down_exps.bias");
         experts = e.add_op("GGML_OP_ADD_ID", p + "moe_down_b", {experts, p + "ffn_down_exps.bias", selected});
@@ -288,14 +315,19 @@ std::string moe_ffn(GraphEmitter& e,
     //   experts [1,T,K,n_embd] * weights -> [1,T,K,n_embd]
     //   TRANSPOSE last two axes -> [1,T,n_embd,K]; SUM_ROWS over K -> [1,T,n_embd,1]
     //   RESHAPE (dynamic) -> [1,1,T,n_embd].
-    auto weighted = e.add_op("GGML_OP_MUL", p + "moe_weighted", {experts, weights});
-    auto tr = e.add_op("GGML_OP_TRANSPOSE", p + "moe_tr", {weighted});
-    auto summed = e.add_op("GGML_OP_SUM_ROWS", p + "moe_sum", {tr});
-    auto moe_out = e.add_op("GGML_OP_RESHAPE",
-                            p + "moe_out",
-                            {summed},
-                            6,
-                            {{"reshape_target", std::vector<int64_t>{1, 1, -1, cfg.n_embd}}, {"special_zero", false}});
+    std::string moe_out;
+    if (kt) {
+        moe_out = e.add_op("GGUF_MOE_COMBINE_KT", p + "moe_out", {experts, weights});
+    } else {
+        auto weighted = e.add_op("GGML_OP_MUL", p + "moe_weighted", {experts, weights});
+        auto tr = e.add_op("GGML_OP_TRANSPOSE", p + "moe_tr", {weighted});
+        auto summed = e.add_op("GGML_OP_SUM_ROWS", p + "moe_sum", {tr});
+        moe_out = e.add_op("GGML_OP_RESHAPE",
+                           p + "moe_out",
+                           {summed},
+                           6,
+                           {{"reshape_target", std::vector<int64_t>{1, 1, -1, cfg.n_embd}}, {"special_zero", false}});
+    }
 
     // Shared experts are always active; some checkpoints omit expert_shared_count.
     if (e.has_weight(p + "ffn_gate_shexp.weight")) {
