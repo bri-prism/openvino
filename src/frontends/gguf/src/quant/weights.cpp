@@ -211,7 +211,8 @@ std::shared_ptr<ov::Node> make_compressed(const WeightTensors& tensors, ov::elem
         // Binary value (2b - 1) * s written as the standard decompression (b - 0.5) * (2s): a scalar zero point
         // and per-group scales, so plugins see an ordinary u1 compressed weight. Doubling a scale is exact.
         const auto precision = tensors.scales.get_element_type();
-        ov::Tensor doubled(precision, tensors.scales.get_shape());
+        // page-aligned (make_weight_tensor) so an integrated GPU can wrap it instead of copying it
+        ov::Tensor doubled = make_weight_tensor(precision, tensors.scales.get_shape());
         const size_t n = tensors.scales.get_size();
         if (precision == ov::element::f16) {
             const auto* src = tensors.scales.data<const ov::float16>();
