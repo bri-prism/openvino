@@ -16,7 +16,15 @@ using namespace cldnn;  // TODO: Remove once namespaces are aligned
 namespace ov::intel_gpu::ocl {
 
 namespace {
+bool raw_blocks(const gather_matmul& d) {
+    return d.weights_ptq1 || d.weights_q1raw;
+}
+
 size_t t1_groups(const RuntimeParams& params) {
+    const auto d = params.typed_desc<gather_matmul>();
+    if (raw_blocks(*d)) {  // one in-band scale per 128-value block; there is no scale input
+        return static_cast<size_t>(d->t1_k) / 128;
+    }
     const auto& weight_shape = params.get_input_layout(gather_matmul::BGMInputIdx::WEIGHT).get_shape();
     const auto& scale_layout = params.get_input_layout(gather_matmul::BGMInputIdx::WEIGHT_SCALE);
     return scale_layout.count() / (weight_shape[0] * weight_shape[1]);
@@ -41,11 +49,12 @@ bool use_dp4a(const RuntimeParams& params) {
     if (group != 64 && group != 128) {
         return false;
     }
-    if (desc->weights_u1 ? (k % group != 0) : (k % 256 != 0)) {
+    const bool bit_units = desc->weights_u1 || desc->weights_q1raw;  // a unit is one group; ternary: 256 values
+    if (bit_units ? (k % group != 0) : (k % 256 != 0)) {
         return false;
     }
     // fewer than 16 units per row are spread over a power-of-two number of lanes (shuffle-xor reduction)
-    const size_t units = desc->weights_u1 ? k / group : k / 256;
+    const size_t units = bit_units ? k / group : k / 256;
     return units >= 16 || (units & (units - 1)) == 0;
 }
 
@@ -54,11 +63,22 @@ size_t dp4a_rows_per_wg(const RuntimeParams& params) {
     const auto desc = params.typed_desc<gather_matmul>();
     const auto k = static_cast<size_t>(desc->t1_k);
     const size_t group = k / t1_groups(params);
-    const size_t units = desc->weights_u1 ? k / group : k / 256;
+    const size_t units = (desc->weights_u1 || desc->weights_q1raw) ? k / group : k / 256;
     const size_t lanes_per_row = std::min<size_t>(units, 16);
     return kDp4aSubgroups * (16 / lanes_per_row) * kDp4aRowIters;
 }
 }  // namespace
+
+bool gathermatmul_t1_raw_gemv_supported(const RuntimeParams& params) {
+    static const bool off = [] {
+        const char* v = std::getenv("OV_GPU_GATHERMATMUL_RAW_GEMV");
+        return v != nullptr && v[0] == '0';
+    }();
+    const auto desc = params.typed_desc<gather_matmul>();
+    // K % 256 == 0: ternary units are two blocks, and binary rows (K / 128 * 18 bytes) must be 4-byte aligned with an
+    // even number of blocks (the kernel's aligned 5-uint window per block)
+    return !off && raw_blocks(*desc) && desc->t1_k > 0 && desc->t1_k % 256 == 0 && use_dp4a(params);
+}
 
 JitConstants GatherMatmulT1Generator::get_jit_constants(const RuntimeParams& params) const {
     auto jit = make_base_jit_constants(params);
@@ -83,6 +103,15 @@ JitConstants GatherMatmulT1Generator::get_jit_constants(const RuntimeParams& par
         jit.make("WEIGHTS_U1", 1);
         jit.make("U1_ZP", std::to_string(desc->u1_zp) + "f");
     }
+    if (desc->weights_ptq1) {
+        jit.make("WEIGHTS_PTQ1", 1);
+    }
+    if (desc->weights_q1raw) {
+        jit.make("WEIGHTS_Q1RAW", 1);
+    }
+    if (raw_blocks(*desc) && std::getenv("OV_GPU_GATHERMATMUL_RAW_GEMV_MUTATE")) {  // test control: perturbs the zero point
+        jit.make("GEMV_MUTATE", 1);
+    }
     return jit;
 }
 
@@ -95,7 +124,9 @@ Arguments GatherMatmulT1Generator::get_arguments_desc(const RuntimeParams& param
     args.push_back({ArgumentDescriptor::Types::INPUT, gather_matmul::BGMInputIdx::WEIGHT});
     args.push_back({ArgumentDescriptor::Types::OUTPUT, 0});
     args.push_back({ArgumentDescriptor::Types::INPUT, gather_matmul::BGMInputIdx::INDICES});
-    args.push_back({ArgumentDescriptor::Types::INPUT, gather_matmul::BGMInputIdx::WEIGHT_SCALE});
+    if (!raw_blocks(*params.typed_desc<gather_matmul>())) {
+        args.push_back({ArgumentDescriptor::Types::INPUT, gather_matmul::BGMInputIdx::WEIGHT_SCALE});
+    }
     args.push_back({ArgumentDescriptor::Types::SCALAR, 0});  // n_tokens
     args.push_back({ArgumentDescriptor::Types::SCALAR, 1});  // n_act
     args.push_back({ArgumentDescriptor::Types::SCALAR, 2});  // top_k

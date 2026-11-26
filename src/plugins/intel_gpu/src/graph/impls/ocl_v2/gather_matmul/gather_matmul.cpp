@@ -153,6 +153,9 @@ public:
                          params.input_layouts.size(), (d->weights_t1 || d->weights_u1) ? (int)gathermatmul_t1_dpas_supported(params) : -1);
         }
         if (params.typed_desc<gather_matmul>()->weights_ptq1 || params.typed_desc<gather_matmul>()->weights_q1raw) {
+            if (gathermatmul_t1_raw_gemv_supported(params)) {
+                add_stage(t1_gemv, params);
+            }
             for (auto& st : t1d) {
                 add_stage(st, params);
             }
@@ -295,10 +298,11 @@ public:
             instance.get_impl_params()->typed_desc<gather_matmul>()->weights_q1raw) {
             update_rt_params(instance);
             auto* t1_rtp = static_cast<GatherMatmulRuntimeParams*>(m_rt_params.get());
-            // raw blocks have only the DPAS path
-            const bool ptq1 = instance.get_impl_params()->typed_desc<gather_matmul>()->weights_ptq1 ||
+            // raw blocks without the dp4a decode kernel have only the DPAS path
+            const bool raw = instance.get_impl_params()->typed_desc<gather_matmul>()->weights_ptq1 ||
                               instance.get_impl_params()->typed_desc<gather_matmul>()->weights_q1raw;
-            if (has_stage(t1d[6]) && (ptq1 || static_cast<size_t>(t1_rtp->n_tokens) >= gathermatmul_t1_dpas_min_tokens())) {
+            const bool dpas_only = raw && !has_stage(t1_gemv);
+            if (has_stage(t1d[6]) && (dpas_only || static_cast<size_t>(t1_rtp->n_tokens) >= gathermatmul_t1_dpas_min_tokens())) {
                 GPU_DEBUG_TRACE_DETAIL << "GatherMatmul Execute t1/u1 DPAS prefill (n_tokens=" << t1_rtp->n_tokens << ")" << std::endl;
                 if (std::getenv("OV_GPU_GATHERMATMUL_T1_DPAS_TRACE")) {
                     std::fprintf(stderr, "[t1-dpas] n_tokens %d top_k %d\n", t1_rtp->n_tokens, t1_rtp->top_k);
@@ -308,6 +312,9 @@ public:
                     ev = execute_stage({ev}, instance, t1d[st]);
                 }
                 return ev;
+            }
+            if (std::getenv("OV_GPU_GATHERMATMUL_T1_DPAS_TRACE")) {
+                std::fprintf(stderr, "[t1-gemv] raw %d n_tokens %d top_k %d\n", (int)raw, t1_rtp->n_tokens, t1_rtp->top_k);
             }
             return execute_stage(events, instance, t1_gemv);
         }
