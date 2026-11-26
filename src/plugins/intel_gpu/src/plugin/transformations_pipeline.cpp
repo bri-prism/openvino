@@ -245,6 +245,9 @@
 #include "transformations/resolve_names_collisions.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/rt_info/keep_const_precision.hpp"
+#include "transformations/rt_info/decompression.hpp"
+#include "transformations/rt_info/dequantization_node.hpp"
+#include "transformations/rt_info/disable_constant_folding.hpp"
 #include "transformations/smart_reshape/matmul_sr.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/matmul.hpp"
@@ -556,6 +559,52 @@ bool gathermatmul_u2_is_t1(const std::shared_ptr<ov::Node>& node) {
     }
     return true;
 }
+
+// u1 weights stay compressed only for the binary GatherMatmul kernel. A u1 constant that did not become a
+// GatherMatmulCompressed weight (a dense MatMul / FullyConnected: no u1 FC kernel here) gets its decompression
+// unmarked so the following ConstantFolding turns it into f16 as before.
+class FoldStrayU1Weights : public ov::pass::ModelPass {
+public:
+    OPENVINO_MODEL_PASS_RTTI("FoldStrayU1Weights");
+    bool run_on_model(const std::shared_ptr<ov::Model>& model) override {
+        bool changed = false;
+        for (const auto& node : model->get_ordered_ops()) {
+            const auto c = ov::as_type_ptr<ov::op::v0::Constant>(node);
+            if (!c || c->get_element_type() != ov::element::u1) {
+                continue;
+            }
+            bool expert = false;
+            for (const auto& in : c->output(0).get_target_inputs()) {
+                expert |= ov::is_type<ov::op::internal::GatherMatmulCompressed>(in.get_node()) && in.get_index() == 1;
+            }
+            if (expert) {
+                continue;
+            }
+            ov::disable_keep_const_precision(c);
+            std::vector<ov::Node*> frontier{c.get()};
+            for (int depth = 0; depth < 6 && !frontier.empty(); ++depth) {
+                std::vector<ov::Node*> next;
+                for (auto* n : frontier) {
+                    for (const auto& in : n->output(0).get_target_inputs()) {
+                        auto* user = in.get_node();
+                        if (!ov::is_type<ov::op::v0::Convert>(user) && !ov::is_type<ov::op::v1::Subtract>(user) &&
+                            !ov::is_type<ov::op::v1::Multiply>(user) && !ov::is_type<ov::op::v1::Reshape>(user)) {
+                            continue;
+                        }
+                        const auto sp = user->shared_from_this();
+                        ov::enable_constant_folding(sp);
+                        ov::unmark_dequantization_node(sp);
+                        ov::unmark_as_decompression(sp);
+                        next.push_back(user);
+                    }
+                }
+                frontier = std::move(next);
+            }
+            changed = true;
+        }
+        return changed;
+    }
+};
 
 class ExpandGatherMatmulScalarZeroPoint : public ov::pass::ModelPass {
 public:
@@ -1202,9 +1251,12 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
         manager.register_pass<ov::pass::TransposeMatMul>();
 
-        manager.register_pass<ov::pass::MarkDequantization>(
-            std::vector<ov::element::Type>{ov::element::i8, ov::element::u8, ov::element::i4, ov::element::u4, ov::element::u3, ov::element::u2},
-            !device_info.supports_immad);
+        // u1 joins when the binary GatherMatmul kernel is requested, or its decompression folds to f16 here
+        std::vector<ov::element::Type> dq_types{ov::element::i8, ov::element::u8, ov::element::i4, ov::element::u4, ov::element::u3, ov::element::u2};
+        if (gathermatmul_u1_requested()) {
+            dq_types.push_back(ov::element::u1);
+        }
+        manager.register_pass<ov::pass::MarkDequantization>(dq_types, !device_info.supports_immad);
         if (config.get_use_onednn() && m_context->get_engine().get_device_info().arch >= cldnn::gpu_arch::xe3p) {
             manager.register_pass<ov::pass::MarkDequantization>(
                 std::vector<ov::element::Type>{ov::element::f8e4m3, ov::element::f8e5m2, ov::element::f4e2m1, ov::element::f8e8m0},
@@ -1966,6 +2018,10 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
         if (enableInt8 && infer_precision == ov::element::f16) {
             manager.register_pass<RemoveFakeQuantizeBeforeDepthwiseConv>();
+        }
+
+        if (gathermatmul_u1_requested()) {
+            manager.register_pass<FoldStrayU1Weights>();
         }
 
         manager.run_passes(func);

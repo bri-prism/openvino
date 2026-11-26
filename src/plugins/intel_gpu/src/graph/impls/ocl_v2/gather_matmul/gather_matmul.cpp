@@ -18,6 +18,11 @@
 #include "common_utils/dispatch_utils.hpp"
 #include "common_utils/jitter.hpp"
 #include "gather_matmul_impl.hpp"
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+
+#include "gathermatmul_t1_dpas_gen.hpp"
 #include "gathermatmul_t1_gen.hpp"
 #include "gather_matmul_inst.h"
 #include "ocl_v2/utils/fused_ops_jitter.hpp"
@@ -121,8 +126,16 @@ public:
     Stage::Ptr onednn_sort = make_stage<GatherMatmulOnednnSortGenerator>();
     Stage::Ptr onednn_scatter = make_stage<GatherMatmulScatterGenerator>();
 #endif
-    // Base-3 ternary (t1) weights: the only path for them, for every token count.
+    // Base-3 ternary (t1) and binary (u1) weights: dp4a GEMV per (column, token, slot); from
+    // gathermatmul_t1_dpas_min_tokens() tokens the expert-major int8 DPAS prefill (gathermatmul_t1_dpas.cl, 7 stages).
     Stage::Ptr t1_gemv = make_stage<GatherMatmulT1Generator>();
+    std::array<Stage::Ptr, 7> t1d = {make_stage<GatherMatmulT1DpasGenerator>(1),
+                                     make_stage<GatherMatmulT1DpasGenerator>(2),
+                                     make_stage<GatherMatmulT1DpasGenerator>(3),
+                                     make_stage<GatherMatmulT1DpasGenerator>(4),
+                                     make_stage<GatherMatmulT1DpasGenerator>(5),
+                                     make_stage<GatherMatmulT1DpasGenerator>(6),
+                                     make_stage<GatherMatmulT1DpasGenerator>(7)};
 
     explicit GatherMatmulOCLImpl() : PrimitiveImplOCL(GatherMatmulImpl::get_type_info_static()) {
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
@@ -133,8 +146,19 @@ public:
     explicit GatherMatmulOCLImpl(const RuntimeParams& impl_param) : GatherMatmulOCLImpl() {
         auto params = impl_param;
         GPU_DEBUG_TRACE_DETAIL << "GatherMatmul create stages for dynamic = " << params.is_dynamic() << "\n";
+        if (std::getenv("OV_GPU_GATHERMATMUL_T1_DPAS_TRACE")) {
+            const auto d = params.typed_desc<gather_matmul>();
+            std::fprintf(stderr, "[t1-dpas] create: t1 %d u1 %d t1_k %lld weights %s inputs %zu supported %d\n", (int)d->weights_t1, (int)d->weights_u1,
+                         (long long)d->t1_k, params.get_input_layout(gather_matmul::BGMInputIdx::WEIGHT).to_short_string().c_str(),
+                         params.input_layouts.size(), (d->weights_t1 || d->weights_u1) ? (int)gathermatmul_t1_dpas_supported(params) : -1);
+        }
         if (params.typed_desc<gather_matmul>()->weights_t1 || params.typed_desc<gather_matmul>()->weights_u1) {
             add_stage(t1_gemv, params);
+            if (gathermatmul_t1_dpas_supported(params) && gathermatmul_t1_dpas_min_tokens() > 0) {
+                for (auto& st : t1d) {
+                    add_stage(st, params);
+                }
+            }
             return;
         }
 
@@ -176,9 +200,36 @@ public:
 
         size_t n_tokens = input_shape[1];
         size_t top_k = indices_shape[1];
-        size_t k = weight_shape.size() == 4 ? weight_shape[2] * weight_shape[3] : weight_shape[2];
+        const auto desc = params.typed_desc<gather_matmul>();
+        const bool packed_lowbit = desc->weights_t1 || desc->weights_u1;  // weights are packed bytes; K is t1_k
+        size_t k = packed_lowbit ? static_cast<size_t>(desc->t1_k)
+                                 : (weight_shape.size() == 4 ? weight_shape[2] * weight_shape[3] : weight_shape[2]);
         size_t n_all_experts = weight_shape[0];
         size_t max_groups = n_all_experts * top_k;
+
+        if (packed_lowbit) {
+            // t1 / u1: buffers 0..8 of the f16 paths are unused (placeholders keep the indices); 9.. for the DPAS prefill
+            for (int i = 0; i <= 8; ++i) {
+                descs.emplace_back(static_cast<size_t>(1), ov::element::i32);
+            }
+            if (gathermatmul_t1_dpas_supported(params)) {
+                const size_t rows = n_tokens * top_k;
+                const size_t ng = k / 128;
+                const size_t max_sub = gathermatmul_t1_dpas_max_subtiles(rows, n_all_experts);
+                descs.emplace_back((rows + 8) * ng, ov::element::f32);                                 // 9: XS
+                descs.emplace_back((rows + 8) * ng, ov::element::i32);                                 // 10: XSUM
+                descs.emplace_back(gathermatmul_t1_dpas_xd_elems(params, max_sub), ov::element::u16);  // 11: XD
+                descs.emplace_back(2 * max_sub, ov::element::i32);                                     // 12: subtiles
+                descs.emplace_back(3 * max_sub, ov::element::i32);                                     // 13: tiles
+                descs.emplace_back(static_cast<size_t>(2), ov::element::i32);                          // 14: meta
+                descs.emplace_back(n_all_experts, ov::element::i32);                                   // 15: counts
+                descs.emplace_back(n_all_experts, ov::element::i32);                                   // 16: offsets
+                descs.emplace_back(rows, ov::element::i32);                                            // 17: pos
+                descs.emplace_back(rows, ov::element::i32);                                            // 18: row_token
+                descs.emplace_back(rows, ov::element::i32);                                            // 19: row_slot
+            }
+            return descs;
+        }
 
         // 0: gathered_A — f16, n_tokens * top_k * K
         descs.emplace_back(n_tokens * top_k * k, ov::element::f16);
@@ -235,6 +286,18 @@ public:
         if (instance.get_impl_params()->typed_desc<gather_matmul>()->weights_t1 ||
             instance.get_impl_params()->typed_desc<gather_matmul>()->weights_u1) {
             update_rt_params(instance);
+            auto* t1_rtp = static_cast<GatherMatmulRuntimeParams*>(m_rt_params.get());
+            if (has_stage(t1d[6]) && static_cast<size_t>(t1_rtp->n_tokens) >= gathermatmul_t1_dpas_min_tokens()) {
+                GPU_DEBUG_TRACE_DETAIL << "GatherMatmul Execute t1/u1 DPAS prefill (n_tokens=" << t1_rtp->n_tokens << ")" << std::endl;
+                if (std::getenv("OV_GPU_GATHERMATMUL_T1_DPAS_TRACE")) {
+                    std::fprintf(stderr, "[t1-dpas] n_tokens %d top_k %d\n", t1_rtp->n_tokens, t1_rtp->top_k);
+                }
+                auto ev = execute_stage(events, instance, t1d[0]);
+                for (size_t st = 1; st < t1d.size(); ++st) {
+                    ev = execute_stage({ev}, instance, t1d[st]);
+                }
+                return ev;
+            }
             return execute_stage(events, instance, t1_gemv);
         }
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
