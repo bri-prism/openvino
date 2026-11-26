@@ -52,6 +52,7 @@ GGUF_OP_CONVERTER(translate_glu_swiglu_oai);
 
 // MoE (mixture-of-experts) routing ops.
 GGUF_OP_CONVERTER(translate_mul_mat_id);
+GGUF_OP_CONVERTER(translate_moe_combine_kt);
 GGUF_OP_CONVERTER(translate_add_id);
 GGUF_OP_CONVERTER(translate_argsort);
 GGUF_OP_CONVERTER(translate_top_k);
