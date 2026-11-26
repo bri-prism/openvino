@@ -386,8 +386,11 @@ private:
         // RMSNorm(o) * sigmoid(g_b g_a x), per head
         auto normed = blocks::rms_norm(m_emit, attn, p + "ssm_norm.weight", p + "kda_normed", m_cfg.rms_eps);
         auto g2 = val(mm(p + "ssm_g_b.weight", mm(p + "ssm_g_a.weight", x, p + "kda_g_a"), p + "kda_g_b"));
-        auto gated = std::make_shared<ov::op::v1::Multiply>(val(normed),
-                                                            std::make_shared<ov::op::v0::Sigmoid>(reshape(g2, {1, -1, H, Dh})));
+        // The gate takes the scan output's live shape: [1, T, H, Dh] stateful, [T, 1, H, Dh] after
+        // SDPAToPagedAttention (PagedGatedDeltaNet). Pinning [1, -1, H, Dh] broadcasts to [T, T, H, Dh] when paged.
+        const auto o = val(normed);
+        auto g_shaped = std::make_shared<ov::op::v1::Reshape>(g2, std::make_shared<ov::op::v3::ShapeOf>(o, ov::element::i64), false);
+        auto gated = std::make_shared<ov::op::v1::Multiply>(o, std::make_shared<ov::op::v0::Sigmoid>(g_shaped));
         const auto merged = reg(p + "kda_gated", reshape(gated, {1, 1, -1, d_inner}));
         return mm(p + "attn_output.weight", merged, p + "kda_out");
     }
