@@ -185,19 +185,9 @@ static void CreateGatherMatmulCompressedOp(ProgramBuilder& p, const std::shared_
         OPENVINO_ASSERT(weights && weights->get_element_type() == ov::element::u1 && zp, "GatherMatmul u1: unexpected inputs");
         const auto& w_shape = weights->get_shape();
         OPENVINO_ASSERT(w_shape.size() == 3 && w_shape[2] % 64 == 0, "GatherMatmul u1: unsupported weights shape ", w_shape);
-        const size_t E = w_shape[0], N = w_shape[1], K = w_shape[2];
-        const cldnn::layout u1_layout(ov::PartialShape{static_cast<int64_t>(E), static_cast<int64_t>(N), static_cast<int64_t>(K / 8)},
-                                      cldnn::data_types::u8,
-                                      cldnn::format::bfyx);
-        auto mem = p.get_engine().allocate_memory(u1_layout, false);
-        {
-            auto& stream = p.get_engine().get_service_stream();
-            cldnn::mem_lock<uint8_t, cldnn::mem_lock_type::write> lock{mem, stream};
-            std::memcpy(lock.data(), weights->get_data_ptr(), E * N * K / 8);
-        }
-        const std::string u1_id = layerName + "_u1_weights";
-        p.add_primitive(*op, cldnn::data(u1_id, mem));
-        inputs[1] = cldnn::input_info(u1_id);
+        const size_t K = w_shape[2];
+        // The u1 constant is already a u1 data primitive holding the same MSB-first bytes (inputs[1]): use it as is, so
+        // the device does not hold a second copy until the end of the build.
         const bool fp8 = set_fp8_scales(p, op, inputs, layerName);
         cldnn::gather_matmul bgm(layerName, inputs, has_bias, /*has_zp=*/false, n_activated_experts);
         bgm.scales_fp8 = fp8;
@@ -224,19 +214,8 @@ static void CreateGatherMatmulRawOp(ProgramBuilder& p, const std::shared_ptr<ov:
     const auto blocks = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(1));
     OPENVINO_ASSERT(blocks && blocks->get_element_type() == ov::element::u8 && blocks->get_shape().size() == 3,
                     "GatherMatmulRaw: blocks must be a u8 [E, N, K / 128 * 28] constant");
-    const auto& s = blocks->get_shape();
-    const cldnn::layout l(ov::PartialShape{static_cast<int64_t>(s[0]), static_cast<int64_t>(s[1]), static_cast<int64_t>(s[2])},
-                          cldnn::data_types::u8,
-                          cldnn::format::bfyx);
-    auto mem = p.get_engine().allocate_memory(l, false);
-    {
-        auto& stream = p.get_engine().get_service_stream();
-        cldnn::mem_lock<uint8_t, cldnn::mem_lock_type::write> lock{mem, stream};
-        std::memcpy(lock.data(), blocks->get_data_ptr(), ov::shape_size(s));
-    }
-    const std::string id = layerName + "_ptq1_blocks";
-    p.add_primitive(*op, cldnn::data(id, mem));
-    inputs[1] = cldnn::input_info(id);
+    // The blocks constant is already a u8 data primitive with exactly these bytes (inputs[1]): use it as is. A private
+    // copy here would keep both on the device until the end of the build (the orphaned constant is only dropped then).
     cldnn::gather_matmul bgm(layerName, inputs, has_bias, /*has_zp=*/false, n_activated_experts);
     bgm.weights_ptq1 = true;
     bgm.t1_k = op->get_k();

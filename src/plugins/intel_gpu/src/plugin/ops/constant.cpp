@@ -1,3 +1,11 @@
+#ifdef _WIN32
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#endif
+#include <cstdio>
+#include <cstdlib>
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -17,6 +25,7 @@
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "moe_offload_constant.hpp"
 #include "openvino/core/weight_sharing_util.hpp"
+#include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/op/bucketize.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert.hpp"
@@ -165,6 +174,98 @@ static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const s
                           << ", size: " << weight_sharing_constant_buffer_view->size()
                           << ", layout: " << constLayout.to_short_string() << std::endl;
             return;
+        }
+        // OV_GPU_WRAP_CONSTANTS=1, integrated GPU: a large constant whose host data is page aligned and needs no type
+        // conversion is wrapped as a host buffer (zero copy) instead of being copied into a new allocation, so the
+        // weights are not held twice during the build. The constant is kept alive with the compiled model.
+        static const bool wrap_constants = [] {
+            const char* e = std::getenv("OV_GPU_WRAP_CONSTANTS");
+            return e != nullptr && e[0] == '1';
+        }();
+        static const bool wrap_trace = std::getenv("OV_GPU_WRAP_TRACE") != nullptr;
+        if (wrap_constants && p.get_engine().get_device_info().dev_type == cldnn::device_type::integrated_gpu) {
+            const size_t bytes = constLayout.bytes_count();
+            const size_t page = ov::util::get_system_page_size();
+            const bool same_type = op->get_output_element_type(0) == ov::element::Type(out_dtype);
+            const bool aligned = (reinterpret_cast<uintptr_t>(data) % page) == 0;
+            // Only committed private memory is wrapped. File-mapped pages (an mmapped GGUF) cannot be pinned by the
+            // driver, and the placeholder mmap (win_mmap_object.cpp) evicts a view into a PAGE_NOACCESS private
+            // reservation that a CPU access faults back in through a vectored handler; the GPU cannot, and faults
+            // (CL_OUT_OF_RESOURCES at inference). Such data is copied once; its source pages are file-backed, so they
+            // do not add to the commit. Every region of the range is checked.
+            bool file_mapped = false;
+#ifdef _WIN32
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(data, &mbi, sizeof(mbi)) == sizeof(mbi)) {
+                const char* q = static_cast<const char*>(data);
+                const char* const end = q + constLayout.bytes_count();
+                MEMORY_BASIC_INFORMATION r = mbi;
+                while (true) {
+                    if (r.Type != MEM_PRIVATE || r.State != MEM_COMMIT || (r.Protect & (PAGE_READWRITE | PAGE_READONLY)) == 0 ||
+                        (r.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
+                        file_mapped = true;
+                        break;
+                    }
+                    q = static_cast<const char*>(r.BaseAddress) + r.RegionSize;
+                    if (q >= end || VirtualQuery(q, &r, sizeof(r)) != sizeof(r))
+                        break;
+                }
+            }
+#endif
+            static size_t wrapped = 0, copied_big = 0, unaligned = 0;
+            if (bytes >= (1u << 20)) {
+                static const size_t wrap_max = [] {
+                    const char* e = std::getenv("OV_GPU_WRAP_MAX_MB");
+                    return e ? static_cast<size_t>(std::strtoull(e, nullptr, 10)) << 20 : SIZE_MAX;
+                }();
+                static const size_t wrap_total_max = [] {
+                    const char* e = std::getenv("OV_GPU_WRAP_TOTAL_MAX_MB");
+                    return e ? static_cast<size_t>(std::strtoull(e, nullptr, 10)) << 20 : SIZE_MAX;
+                }();
+                // a constant feeding a Convert is folded into new memory by constant propagation anyway (and that fold
+                // cannot read a wrapped buffer), so only direct consumers get a wrapped constant
+                bool feeds_convert = false;
+                for (auto& t : op->output(0).get_target_inputs())
+                    feeds_convert |= ov::is_type<ov::op::v0::Convert>(t.get_node());
+                if (same_type && aligned && !file_mapped && !feeds_convert && bytes % 64 == 0 && bytes == op->get_byte_size() && !constLayout.format.is_image_2d() && bytes <= wrap_max &&
+                    wrapped + bytes <= wrap_total_max && [] {
+                        static int idx = 0;
+                        static const int lo = std::getenv("OV_GPU_WRAP_FROM") ? std::atoi(std::getenv("OV_GPU_WRAP_FROM")) : 0;
+                        static const int hi = std::getenv("OV_GPU_WRAP_TO") ? std::atoi(std::getenv("OV_GPU_WRAP_TO")) : 1 << 30;
+                        const int i = idx++;
+                        return i >= lo && i < hi;
+                    }()) {
+                    auto holder = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::op::v0::Constant>>>(const_cast<char*>(data), bytes, op);
+                    p.register_weight_sharing_source_buffer(holder);
+                    cldnn::memory::ptr mem = p.get_engine().create_hostbuffer(data, bytes, cldnn::allocation_type::cl_mem, constLayout);
+                    p.add_primitive(*op, cldnn::data(initialconstPrimID, mem));
+                    p.blobMemCache[cache_key] = initialconstPrimID;
+                    wrapped += bytes;
+                    if (wrap_trace) {
+                        std::string users;
+                        for (auto& t : op->output(0).get_target_inputs())
+                            users += std::string(" ") + t.get_node()->get_type_name() + "(" + t.get_node()->get_friendly_name() + ")";
+                        std::fprintf(stderr, "[wrap-users] %s %s %s:%s\n", initialconstPrimID.c_str(), op->get_friendly_name().c_str(),
+                                     op->get_output_element_type(0).get_type_name().c_str(), users.c_str());
+#ifdef _WIN32
+                        std::fprintf(stderr, "[wrap-mem] %s type 0x%lx protect 0x%lx state 0x%lx alloc_base %p region %zu ptr %p%c", initialconstPrimID.c_str(),
+                                     (unsigned long)mbi.Type, (unsigned long)mbi.Protect, (unsigned long)mbi.State, mbi.AllocationBase, (size_t)mbi.RegionSize, data, 10);
+#endif
+                    }
+                    if (wrap_trace)
+                        std::fprintf(stderr, "[wrap] %s %.1f MB (wrapped total %.2f GiB)\n", initialconstPrimID.c_str(), bytes / 1048576.0, wrapped / 1073741824.0);
+                    return;
+                }
+                if (!aligned || file_mapped)
+                    unaligned += bytes;
+                copied_big += bytes;
+                if (wrap_trace && bytes != op->get_byte_size())
+                    std::fprintf(stderr, "[wrap] size mismatch %s layout %zu bytes vs constant %zu\n", initialconstPrimID.c_str(), bytes, op->get_byte_size());
+                if (wrap_trace)
+                    std::fprintf(stderr, "[wrap] COPY %s %.1f MB (%s%s; copied big total %.2f GiB, unaligned %.2f GiB)\n", initialconstPrimID.c_str(),
+                                 bytes / 1048576.0, aligned ? "" : "unaligned ", same_type ? "" : "type conversion", copied_big / 1073741824.0,
+                                 unaligned / 1073741824.0);
+            }
         }
         auto partial_upload = try_prepare_partial_upload(p.get_engine(), p.get_config(), op, const_shape, out_dtype, constFormat, constLayout);
 
