@@ -35,6 +35,7 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/gguf_block_dequant.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reshape.hpp"
@@ -957,15 +958,37 @@ std::shared_ptr<ov::Node> make_weight_node(const ov::Tensor& data,
     return make_weight_node(tensors, qtype, name);
 }
 
+static bool raw_expert_blocks_enabled() {
+    const char* v = std::getenv("OV_GGUF_RAW_BLOCKS");
+    return v && std::strcmp(v, "0") != 0;
+}
+
 ov::Shape mxfp4_packed_shape(const ov::Shape& shape) {
     OPENVINO_ASSERT(shape.size() > 2 && shape.back() % 32 == 0, "Invalid packed MXFP4 expert shape");
     return {1, shape[shape.size() - 3], shape[shape.size() - 2], shape.back() / 32, 17};
 }
 
 std::shared_ptr<ov::Node> make_weight_node(const GgufWeight& source) {
+    const auto& shape = source.shape;
+    if (shape.size() > 2 && source.qtype == GGUF_TYPE_PTQ1_0 && raw_expert_blocks_enabled()) {
+        // Experts stay as the GGUF bytes (shared with the source, no copy); a plugin reads the 28-byte blocks
+        // directly, and GGUFBlockDequant's evaluate() covers everything else.
+        const size_t k = shape.back();
+        OPENVINO_ASSERT(k % 128 == 0, "[GGUF] PTQ1_0 row length must be a multiple of 128");
+        ov::Shape raw_shape = shape;
+        raw_shape.back() = k / 128 * 28;
+        OPENVINO_ASSERT(source.data.get_byte_size() == ov::shape_size(raw_shape), "PTQ1_0 expert byte size mismatch");
+        ov::Tensor raw(ov::element::u8, raw_shape, source.data.data());
+        raw = ov::Tensor(raw, std::make_shared<ov::Tensor>(source.data));
+        auto blocks = std::make_shared<ov::op::v0::Constant>(raw);
+        auto dequant = std::make_shared<ov::op::internal::GGUFBlockDequant>(blocks,
+                                                                            "ptq1_0",
+                                                                            int64_t{128},
+                                                                            static_cast<int64_t>(k));
+        return std::make_shared<ov::op::v0::Convert>(dequant, ov::element::f32);
+    }
     if (source.native)
         return make_weight_node(unpack_gguf_weight(source), source.qtype, source.source_name);
-    const auto& shape = source.shape;
     if (shape.size() > 2 && source.qtype == GGUF_TYPE_MXFP4) {
         const auto packed_shape = mxfp4_packed_shape(shape);
         OPENVINO_ASSERT(source.data.get_byte_size() == ov::shape_size(packed_shape), "MXFP4 packed byte size mismatch");

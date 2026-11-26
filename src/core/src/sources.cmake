@@ -120,6 +120,7 @@ set(LIBRARY_SRC
     ${CMAKE_CURRENT_LIST_DIR}/op/floor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/floor_mod.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/gated_delta_net.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/gguf_block_dequant.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/hyper_connection_mix.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/hyper_connection_post.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/gather.cpp
