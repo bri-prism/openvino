@@ -224,19 +224,48 @@ ov::Output<ov::Node> boft_rotate(ov::Output<ov::Node> x, int64_t block, bool mat
 }
 }  // namespace
 
-// Expert-input rotation experiment (OV_GGUF_EXPERT_ROT): Hadamard over blocks of `hblock` features (FWHT), then,
-// when boft_block > 0, a BOFT-style composed block-diagonal rotation over blocks of `boft_block`. Last axis only.
+// Sylvester Hadamard over rows of `block` features as two small MatMuls: H_block = H_a (x) H_b with a * b = block
+// (a high bits, b low bits), since (-1)^popcount(r & c) splits over the two bit fields and 1/sqrt(block) =
+// 1/sqrt(a) * 1/sqrt(b). Costs a + b MACs per element in two ops instead of log2(block) eltwise stages (FWHT) or
+// `block` MACs (dense matrix). x: [-1, block].
+ov::Output<ov::Node> hadamard_kron(const NodeContext& context, ov::Output<ov::Node> x, int64_t block) {
+    using namespace ov::op;
+    int64_t lg = 0;
+    while ((int64_t{1} << lg) < block)
+        ++lg;
+    const int64_t a = int64_t{1} << (lg / 2), b = block / a;
+    auto r = std::make_shared<v1::Reshape>(x, v0::Constant::create(ov::element::i64, {3}, {int64_t{-1}, a, b}), false);
+    // y[ra, rb] = sum H_a[ra, ia] H_b[rb, ib] x[ia, ib]: x @ H_b (H symmetric), then H_a @ (.) broadcast over rows
+    auto hb = context.get_hadamard_matrix(x.get_element_type(), static_cast<size_t>(b));
+    auto ha = context.get_hadamard_matrix(x.get_element_type(), static_cast<size_t>(a));
+    auto t = std::make_shared<v0::MatMul>(r, hb, false, false);
+    auto y = std::make_shared<v0::MatMul>(ha, t, false, false);
+    return std::make_shared<v1::Reshape>(y, v0::Constant::create(ov::element::i64, {2}, {int64_t{-1}, block}), false);
+}
+
+// Expert-input rotation experiment (OV_GGUF_EXPERT_ROT): Hadamard over blocks of `hblock` features (hform: fwht
+// stages, kron two-MatMul, or dense matrix), then, when boft_block > 0, a BOFT-style composed block-diagonal
+// rotation over blocks of `boft_block`. Last axis only.
 ov::Output<ov::Node> rotate_last_axis(const NodeContext& context,
                                       ov::Output<ov::Node> x,
                                       int64_t hblock,
-                                      int64_t boft_block) {
+                                      int64_t boft_block,
+                                      const std::string& hform) {
     using namespace ov::op;
     const auto ci64 = [](const std::vector<int64_t>& v) {
         return v0::Constant::create(ov::element::i64, {v.size()}, v);
     };
     auto orig = std::make_shared<v3::ShapeOf>(x, ov::element::i64);
     ov::Output<ov::Node> r = std::make_shared<v1::Reshape>(x, ci64({-1, hblock}), false);
-    r = hadamard_butterfly(r, hblock, &context, false);
+    if (hform == "kron")
+        r = hadamard_kron(context, r, hblock);
+    else if (hform == "matrix")
+        r = std::make_shared<v0::MatMul>(r,
+                                         context.get_hadamard_matrix(r.get_element_type(), static_cast<size_t>(hblock)),
+                                         false,
+                                         false);
+    else
+        r = hadamard_butterfly(r, hblock, &context, false);
     if (boft_block > 0) {
         r = std::make_shared<v1::Reshape>(r, ci64({-1, boft_block}), false);
         r = boft_rotate(r, boft_block, true);
