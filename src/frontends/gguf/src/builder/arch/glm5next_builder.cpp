@@ -40,6 +40,7 @@
 #include "openvino/op/logical_and.hpp"
 #include "openvino/op/logical_or.hpp"
 #include "openvino/op/convert_like.hpp"
+#include "openvino/op/hyper_connection_pre.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/minimum.hpp"
@@ -344,6 +345,26 @@ private:
     // ---- mHC ------------------------------------------------------------------------------------------------
     Mix hc_pre(const Out& h, const std::string& p, const std::string& kind) {
         const auto tag = p + "hc_" + kind;
+        // OV_GGUF_HC_PRE_FUSED=1: the whole pre side (RMS, hc_fn projection, mix, pre-weighted sum) as one
+        // HyperConnectionPre op, so a plugin can run each mHC site as one launch instead of 7-9 tiny ones.
+        if (const char* f = std::getenv("OV_GGUF_HC_PRE_FUSED"); f && *f && std::string(f) != "0") {
+            const int64_t M = (2 + m_hc) * m_hc;
+            auto op = std::make_shared<ov::op::internal::HyperConnectionPre>(
+                h,
+                weight(p + "hc_" + kind + "_fn.weight"),
+                reshape(weight(p + "hc_" + kind + "_scale.weight"), {3}),
+                reshape(weight(p + "hc_" + kind + "_base.weight"), {M}),
+                m_hc,
+                m_sk_iters,
+                m_hc_eps,
+                m_cfg.rms_eps);
+            Mix mix;
+            mix.y = reg(tag + "_pre", reshape(op->output(0), {1, 1, -1, m_cfg.n_embd}));
+            mix.post = reshape(op->output(1), {1, -1, m_hc, 1});
+            // comb [src][dst] -> [dst][src] for the post MatMul over src
+            mix.comb = transpose(op->output(2), {0, 1, 3, 2});
+            return mix;
+        }
         auto flat = reg(tag + "_flat", reshape(h, {1, 1, -1, m_hc * m_cfg.n_embd}));
         flat = m_emit.add_op("GGML_OP_RMS_NORM", tag + "_flat_norm", {flat}, 0, {{"eps", m_cfg.rms_eps}});
         const auto mixes = mm(p + "hc_" + kind + "_fn.weight", flat, tag + "_mixes");  // [1, 1, T, (2+hc)*hc]
