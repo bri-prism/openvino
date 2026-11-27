@@ -48,6 +48,7 @@
 #include "pass/isolate_precision_sensitive_outputs.hpp"
 #include "pass/lower_set_rows_stateless.hpp"
 #include "pass/materialize_weights.hpp"
+#include "pass/two_stage_head.hpp"
 #include "pass/prune_orphaned_parameters.hpp"
 #include "quant/weights.hpp"
 #include "transformations/common_optimizations/fuse_gated_delta_net.hpp"
@@ -378,6 +379,7 @@ std::shared_ptr<Model> TranslateSession::apply_transformations(std::shared_ptr<M
     ov::pass::Manager weight_normalization;
     weight_normalization.register_pass<pass::MaterializeGGUFWeights>();
     weight_normalization.run_passes(model);
+    pass::apply_two_stage_head(model);  // experiment, OV_GGUF_HEAD_TWO_STAGE=k
     ov::pass::Manager manager;
     manager.set_per_pass_validation(true);
     manager.register_pass<ov::pass::MarkCompressedFloatConstants>();
