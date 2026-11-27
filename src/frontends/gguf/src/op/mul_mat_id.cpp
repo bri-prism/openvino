@@ -412,6 +412,8 @@ OutputVector translate_mul_mat_id(const NodeContext& context) {
     if (activations.get_element_type() != ov::element::f32) {
         activations = std::make_shared<ov::op::v0::Convert>(activations, ov::element::f32);
     }
+    // GGUF Hadamard metadata on stacked expert weights: rotate the expert input's last axis (no-op without it)
+    activations = apply_hadamard(context, activations);
     // OV_GGUF_EXPERT_ROT experiment (timing only, weights not counter-rotated): rotate the expert input's last axis
     // with Hadamard-512 (h512) or Hadamard-512 followed by BOFT 64x64 blocks (h512_boft64). A _kron or _matrix
     // suffix picks the Hadamard lowering (two small MatMuls / dense 512x512) instead of FWHT stages.
