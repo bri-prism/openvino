@@ -298,11 +298,12 @@ ov::Output<ov::Node> apply_hadamard(const NodeContext& context, ov::Output<ov::N
     }
     if (rot_kind == "hadamard_matrix")
         matrix_form = true;
+    const bool kron = rot_kind == "hadamard_kron";
     const auto heads = context.get_attribute<std::vector<int64_t>>("hadamard_gdn_heads", {});
     const auto signs = context.get_attribute<ov::Tensor>("hadamard_signs", ov::Tensor{});
     const bool inverse = context.get_attribute<bool>("hadamard_inverse", false);
     const bool use_matrix =
-        rot_kind != "hadamard_fwht" && (matrix_form || inverse) && (block >= 256 || rot_kind == "hadamard_matrix") &&
+        !kron && rot_kind != "hadamard_fwht" && (matrix_form || inverse) && (block >= 256 || rot_kind == "hadamard_matrix") &&
         (input.get_element_type() == ov::element::f32 || input.get_element_type() == ov::element::f16);
     auto* cached = context.get_hadamard_cache_entry(input, block, inverse, use_matrix, heads, signs);
     if (cached && cached->get_node())
@@ -342,7 +343,7 @@ ov::Output<ov::Node> apply_hadamard(const NodeContext& context, ov::Output<ov::N
         input = std::make_shared<v1::Reshape>(input, pattern(restored_shape), true);
     } else {
         input = std::make_shared<v1::Reshape>(input, pattern({-1, block}), false);
-        input = hadamard_butterfly(input, block, &context, block == 1024);
+        input = kron ? hadamard_kron(context, input, block) : hadamard_butterfly(input, block, &context, block == 1024);
         input = std::make_shared<v1::Reshape>(input, original, false);
     }
     if (signs && inverse)
