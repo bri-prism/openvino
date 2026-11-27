@@ -100,6 +100,9 @@ public:
     }
     // prism.hadamard.mla_latent: the trained MLA kv_b_proj carries R = D H D on its latent input, so the builder
     // rotates the normalized kv latent once (before the cache and the k_b / v_b paths) instead of any k_b / v_b input.
+    bool is_hadamard_weight(const std::string& name) const {
+        return m_hadamard_weights.count(name) != 0;
+    }
     bool hadamard_mla_latent() const {
         return m_hadamard_mla_latent;
     }
