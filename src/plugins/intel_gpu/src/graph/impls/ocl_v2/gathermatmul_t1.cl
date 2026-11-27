@@ -179,6 +179,11 @@ KERNEL(gathermatmul_t1)(OPTIONAL_SHAPE_INFO_ARG
 #if !RAW_BLOCKS
                         const __global SCALE_T* scales,
 #endif
+#if SHARED_XQ || T1_QUANT_ONLY
+                        __global uint* xqg,
+                        __global float* xsg,
+                        __global int* xsumg,
+#endif
                         int n_tokens,
                         int n_act,
                         int top_k) {
@@ -190,12 +195,31 @@ KERNEL(gathermatmul_t1)(OPTIONAL_SHAPE_INFO_ARG
     const uint lane = get_sub_group_local_id();
     const uint sg = get_sub_group_id();
     const uint flat = get_group_id(2);
+#if T1_QUANT_ONLY
+    // one work-group per activation row (token, a_slot): quantize it once for every column work-group of the gemv
+    const uint token = flat / n_act;
+    const uint a_slot = flat % n_act;
+    const uint slot = 0;    // the column loop below is compiled but not reached
+    const int expert = 0;
+#else
     const uint token = flat / top_k;
     const uint slot = flat % top_k;
     const int expert = indices[token * top_k + slot];
     const uint a_slot = min((int)slot, n_act - 1);
+#endif
+#if SHARED_XQ || T1_QUANT_ONLY
+    const size_t xrow = (size_t)a_slot * n_tokens + token;
+#endif
     const __global half* a = input_ptr + ((size_t)a_slot * n_tokens + token) * K_SIZE;
 
+#if SHARED_XQ
+    // activations quantized once per row by the T1_QUANT_ONLY stage
+    for (uint u = lid; u < UNITS * XQ_UNIT; u += WG_SIZE) xq[u] = xqg[xrow * (UNITS * XQ_UNIT) + u];
+    for (uint g = lid; g < NG; g += WG_SIZE) {
+        xs[g] = xsg[xrow * NG + g];
+        xsum[g] = xsumg[xrow * NG + g];
+    }
+#elif !SKIP_QUANT
     // 1. per-group int8 scale and sum (one subgroup per group)
     for (uint g = sg; g < NG; g += WG_SG) {
         float m = 0.0f;
@@ -242,7 +266,16 @@ KERNEL(gathermatmul_t1)(OPTIONAL_SHAPE_INFO_ARG
         }
         xq[u] = packed;
     }
+#endif
     barrier(CLK_LOCAL_MEM_FENCE);
+#if T1_QUANT_ONLY
+    for (uint u = lid; u < UNITS * XQ_UNIT; u += WG_SIZE) xqg[xrow * (UNITS * XQ_UNIT) + u] = xq[u];
+    for (uint g = lid; g < NG; g += WG_SIZE) {
+        xsg[xrow * NG + g] = xs[g];
+        xsumg[xrow * NG + g] = xsum[g];
+    }
+    return;
+#endif
 
     // 3. output columns
     const uint row_in_sg = lane / LANES_PER_ROW;

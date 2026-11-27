@@ -129,6 +129,7 @@ public:
     // Base-3 ternary (t1) and binary (u1) weights: dp4a GEMV per (column, token, slot); from
     // gathermatmul_t1_dpas_min_tokens() tokens the expert-major int8 DPAS prefill (gathermatmul_t1_dpas.cl, 7 stages).
     Stage::Ptr t1_gemv = make_stage<GatherMatmulT1Generator>();
+    Stage::Ptr t1_quant = make_stage<GatherMatmulT1Generator>(true);
     std::array<Stage::Ptr, 7> t1d = {make_stage<GatherMatmulT1DpasGenerator>(1),
                                      make_stage<GatherMatmulT1DpasGenerator>(2),
                                      make_stage<GatherMatmulT1DpasGenerator>(3),
@@ -154,6 +155,9 @@ public:
         }
         if (params.typed_desc<gather_matmul>()->weights_ptq1 || params.typed_desc<gather_matmul>()->weights_q1raw) {
             if (gathermatmul_t1_raw_gemv_supported(params)) {
+                if (gathermatmul_t1_shared_quant(params)) {
+                    add_stage(t1_quant, params);
+                }
                 add_stage(t1_gemv, params);
             }
             for (auto& st : t1d) {
@@ -162,6 +166,9 @@ public:
             return;
         }
         if (params.typed_desc<gather_matmul>()->weights_t1 || params.typed_desc<gather_matmul>()->weights_u1) {
+            if (gathermatmul_t1_shared_quant(params)) {
+                add_stage(t1_quant, params);
+            }
             add_stage(t1_gemv, params);
             if (gathermatmul_t1_dpas_supported(params) && gathermatmul_t1_dpas_min_tokens() > 0) {
                 for (auto& st : t1d) {
@@ -236,6 +243,15 @@ public:
                 descs.emplace_back(rows, ov::element::i32);                                            // 17: pos
                 descs.emplace_back(rows, ov::element::i32);                                            // 18: row_token
                 descs.emplace_back(rows, ov::element::i32);                                            // 19: row_slot
+            }
+            if (gathermatmul_t1_shared_quant(params)) {
+                while (descs.size() < 20) {
+                    descs.emplace_back(static_cast<size_t>(1), ov::element::i32);  // DPAS buffers absent: placeholders
+                }
+                const size_t xrows = std::max<size_t>(n_tokens * top_k, 1);
+                descs.emplace_back(xrows * gathermatmul_t1_shared_xq_uints(params), ov::element::u32);  // 20: XQ (int8 permuted)
+                descs.emplace_back(xrows * gathermatmul_t1_shared_groups(params), ov::element::f32);    // 21: XS
+                descs.emplace_back(xrows * gathermatmul_t1_shared_groups(params), ov::element::i32);    // 22: XSUM
             }
             return descs;
         }
@@ -315,6 +331,10 @@ public:
             }
             if (std::getenv("OV_GPU_GATHERMATMUL_T1_DPAS_TRACE")) {
                 std::fprintf(stderr, "[t1-gemv] raw %d n_tokens %d top_k %d\n", (int)raw, t1_rtp->n_tokens, t1_rtp->top_k);
+            }
+            if (has_stage(t1_quant)) {
+                auto ev = execute_stage(events, instance, t1_quant);
+                return execute_stage({ev}, instance, t1_gemv);
             }
             return execute_stage(events, instance, t1_gemv);
         }

@@ -90,6 +90,23 @@ bool gathermatmul_t1_raw_gemv_supported(const RuntimeParams& params) {
     return !off && raw_blocks(*desc) && desc->t1_k > 0 && desc->t1_k % 256 == 0 && use_dp4a(params);
 }
 
+bool gathermatmul_t1_shared_quant(const RuntimeParams& params) {
+    static const bool on = [] {
+        const char* v = std::getenv("OV_GPU_GATHERMATMUL_SHARED_Q");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on && use_dp4a(params);
+}
+
+size_t gathermatmul_t1_shared_xq_uints(const RuntimeParams& params) {
+    const auto k = static_cast<size_t>(params.typed_desc<gather_matmul>()->t1_k);
+    return (k / 256 + 1) * 70;  // <= 70 uints per 256 values for every format (PTQ1: 5 digits x 14 uints)
+}
+
+size_t gathermatmul_t1_shared_groups(const RuntimeParams& params) {
+    return t1_groups(params);
+}
+
 JitConstants GatherMatmulT1Generator::get_jit_constants(const RuntimeParams& params) const {
     auto jit = make_base_jit_constants(params);
     const auto desc = params.typed_desc<gather_matmul>();
@@ -119,6 +136,12 @@ JitConstants GatherMatmulT1Generator::get_jit_constants(const RuntimeParams& par
     if (desc->weights_q1raw) {
         jit.make("WEIGHTS_Q1RAW", 1);
     }
+    if (gathermatmul_t1_shared_quant(params)) {
+        jit.make(m_quant_only ? "T1_QUANT_ONLY" : "SHARED_XQ", 1);
+    }
+    if (std::getenv("OV_GPU_GATHERMATMUL_SKIP_QUANT")) {  // TIMING ONLY (wrong results): skip the per-WG activation quantize
+        jit.make("SKIP_QUANT", 1);
+    }
     if (raw_blocks(*desc) && std::getenv("OV_GPU_GATHERMATMUL_RAW_GEMV_MUTATE")) {  // test control: perturbs the zero point
         jit.make("GEMV_MUTATE", 1);
     }
@@ -137,6 +160,11 @@ Arguments GatherMatmulT1Generator::get_arguments_desc(const RuntimeParams& param
     if (!raw_blocks(*params.typed_desc<gather_matmul>())) {
         args.push_back({ArgumentDescriptor::Types::INPUT, gather_matmul::BGMInputIdx::WEIGHT_SCALE});
     }
+    if (gathermatmul_t1_shared_quant(params)) {
+        args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 20});
+        args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 21});
+        args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 22});
+    }
     args.push_back({ArgumentDescriptor::Types::SCALAR, 0});  // n_tokens
     args.push_back({ArgumentDescriptor::Types::SCALAR, 1});  // n_act
     args.push_back({ArgumentDescriptor::Types::SCALAR, 2});  // top_k
@@ -144,7 +172,7 @@ Arguments GatherMatmulT1Generator::get_arguments_desc(const RuntimeParams& param
 }
 
 DispatchDataFunc GatherMatmulT1Generator::get_dispatch_data_func() const {
-    return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams* rt_params) {
+    return DispatchDataFunc{[quant_only = m_quant_only](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams* rt_params) {
         auto* rtp = static_cast<GatherMatmulRuntimeParams*>(rt_params);
         auto& wgs = kd.params.workGroups;
         auto& scalars = kd.params.scalars;
@@ -155,7 +183,10 @@ DispatchDataFunc GatherMatmulT1Generator::get_dispatch_data_func() const {
         const size_t n_tokens = static_cast<size_t>(rtp->n_tokens);
         const size_t top_k = static_cast<size_t>(rtp->top_k);
 
-        if (use_dp4a(params)) {
+        if (quant_only) {
+            wgs.global = {kDp4aSubgroups * 16, 1, n_tokens * static_cast<size_t>(rtp->n_activated_experts)};
+            wgs.local = {kDp4aSubgroups * 16, 1, 1};
+        } else if (use_dp4a(params)) {
             const size_t rows = dp4a_rows_per_wg(params);
             wgs.global = {kDp4aSubgroups * 16, (n + rows - 1) / rows, n_tokens * top_k};
             wgs.local = {kDp4aSubgroups * 16, 1, 1};
