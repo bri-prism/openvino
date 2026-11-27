@@ -37,6 +37,7 @@
 #include "openvino/op/slice.hpp"
 #include "openvino/op/split.hpp"
 #include "openvino/op/sqrt.hpp"
+#include "openvino/op/broadcast.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
@@ -53,6 +54,19 @@ bool has_nonnegative_indices(const ov::Output<ov::Node>& output) {
         const auto node = current.get_node_shared_ptr();
         if (ov::is_type<ov::op::util::TopKBase>(node))
             return current.get_index() == 1;
+        // constant ids (e.g. "every head" for a per-head MUL_MAT_ID) are non-negative when every value is
+        if (const auto c = ov::as_type_ptr<ov::op::v0::Constant>(node)) {
+            if (!c->get_element_type().is_integral())
+                return false;
+            const auto v = c->cast_vector<int64_t>();
+            return std::all_of(v.begin(), v.end(), [](int64_t x) {
+                return x >= 0;
+            });
+        }
+        if (ov::is_type<ov::op::v3::Broadcast>(node) || ov::is_type<ov::op::v1::Broadcast>(node)) {
+            current = node->input_value(0);
+            continue;
+        }
         if (const auto convert = ov::as_type_ptr<ov::op::v0::Convert>(node)) {
             const auto source_type = convert->get_input_element_type(0);
             const auto target_type = convert->get_output_element_type(0);
