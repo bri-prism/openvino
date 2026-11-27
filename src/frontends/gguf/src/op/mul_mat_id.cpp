@@ -413,12 +413,21 @@ OutputVector translate_mul_mat_id(const NodeContext& context) {
         activations = std::make_shared<ov::op::v0::Convert>(activations, ov::element::f32);
     }
     // OV_GGUF_EXPERT_ROT experiment (timing only, weights not counter-rotated): rotate the expert input's last axis
-    // with Hadamard-512 (h512) or Hadamard-512 followed by BOFT 64x64 blocks (h512_boft64).
-    if (const auto rot = context.get_attribute<std::string>("expert_rot", ""); !rot.empty()) {
+    // with Hadamard-512 (h512) or Hadamard-512 followed by BOFT 64x64 blocks (h512_boft64). A _kron or _matrix
+    // suffix picks the Hadamard lowering (two small MatMuls / dense 512x512) instead of FWHT stages.
+    if (auto rot = context.get_attribute<std::string>("expert_rot", ""); !rot.empty()) {
+        std::string hform = "fwht";
+        for (const std::string f : {"kron", "matrix"}) {
+            const auto suffix = "_" + f;
+            if (rot.size() > suffix.size() && rot.compare(rot.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                hform = f;
+                rot.resize(rot.size() - suffix.size());
+            }
+        }
         const auto& aps = activations.get_partial_shape();
         const int64_t width = aps[aps.size() - 1].get_length();
         if (width % 512 == 0)
-            activations = rotate_last_axis(context, activations, 512, rot == "h512_boft64" ? 64 : 0);
+            activations = rotate_last_axis(context, activations, 512, rot == "h512_boft64" ? 64 : 0, hform);
     }
     auto ids = context.get_input(2);
     if (ids.get_element_type() != ov::element::i32 && ids.get_element_type() != ov::element::i64) {

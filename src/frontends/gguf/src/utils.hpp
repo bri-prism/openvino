@@ -69,7 +69,8 @@ ov::Output<ov::Node> make_l2_norm(const ov::Output<ov::Node>& x, float eps);
 ov::Output<ov::Node> rotate_last_axis(const NodeContext& context,
                                       ov::Output<ov::Node> x,
                                       int64_t hblock,
-                                      int64_t boft_block);
+                                      int64_t boft_block,
+                                      const std::string& hform = "fwht");
 ov::Output<ov::Node> apply_hadamard(const NodeContext& context, ov::Output<ov::Node> input, bool matrix_form = false);
 void decompose_hadamard(ov::Output<ov::Node> input);
 
