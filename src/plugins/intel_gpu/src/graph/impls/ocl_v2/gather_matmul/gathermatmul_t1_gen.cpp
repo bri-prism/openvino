@@ -33,7 +33,17 @@ size_t t1_groups(const RuntimeParams& params) {
 // dp4a variant (int8 activations in SLM, SWAR digit/bit extraction): needs 64- or 128-value weight groups and, for
 // t1, K a multiple of 256 (4-block units). OV_GPU_GATHERMATMUL_T1_LEGACY=1 forces the per-value reference kernel.
 constexpr size_t kDp4aSubgroups = 8;
-constexpr size_t kDp4aRowIters = 4;
+// Output columns a work-group handles per subgroup row slot. Every work-group quantizes the activation row once, so more
+// iterations mean fewer work-groups and less repeated quantization, at the cost of fewer work-groups in parallel.
+// OV_GPU_GATHERMATMUL_T1_ROW_ITERS overrides the default.
+size_t dp4a_row_iters() {
+    static const size_t v = [] {
+        const char* e = std::getenv("OV_GPU_GATHERMATMUL_T1_ROW_ITERS");
+        const size_t n = e != nullptr ? static_cast<size_t>(std::strtoul(e, nullptr, 10)) : size_t{4};
+        return n == 0 ? size_t{4} : n;
+    }();
+    return v;
+}
 
 bool use_dp4a(const RuntimeParams& params) {
     static const bool legacy = [] {
@@ -65,7 +75,7 @@ size_t dp4a_rows_per_wg(const RuntimeParams& params) {
     const size_t group = k / t1_groups(params);
     const size_t units = (desc->weights_u1 || desc->weights_q1raw) ? k / group : k / 256;
     const size_t lanes_per_row = std::min<size_t>(units, 16);
-    return kDp4aSubgroups * (16 / lanes_per_row) * kDp4aRowIters;
+    return kDp4aSubgroups * (16 / lanes_per_row) * dp4a_row_iters();
 }
 }  // namespace
 
@@ -94,7 +104,7 @@ JitConstants GatherMatmulT1Generator::get_jit_constants(const RuntimeParams& par
     if (use_dp4a(params)) {
         jit.make("T1_DP4A", 1);
         jit.make("WG_SG", kDp4aSubgroups);
-        jit.make("ROW_ITERS", kDp4aRowIters);
+        jit.make("ROW_ITERS", dp4a_row_iters());
     }
     if (desc->scales_fp8) {
         jit.make("SCALES_FP8", 1);
