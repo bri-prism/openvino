@@ -153,9 +153,15 @@ std::string GraphEmitter::add_op(const std::string& op_type,
 }
 
 void GraphEmitter::validate_hadamard() const {
+    validate_hadamard([](const std::string&) {
+        return true;
+    });
+}
+
+void GraphEmitter::validate_hadamard(const std::function<bool(const std::string&)>& in_scope) const {
     for (const auto& names : {m_hadamard_weights, m_hadamard_inverse_weights})
         for (const auto& name : names)
-            OPENVINO_ASSERT(m_hadamard_consumed.count(name), "[GGUF] unused Hadamard weight: ", name);
+            OPENVINO_ASSERT(!in_scope(name) || m_hadamard_consumed.count(name), "[GGUF] unused Hadamard weight: ", name);
 }
 
 void GraphEmitter::configure_hadamard(const std::map<std::string, GGUFMetaData>& config) {

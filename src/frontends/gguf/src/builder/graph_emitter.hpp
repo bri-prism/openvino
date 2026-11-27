@@ -93,6 +93,8 @@ public:
 
     void configure_hadamard(const std::map<std::string, GGUFMetaData>& config);
     void validate_hadamard() const;
+    // Same check over the Hadamard weights `in_scope` accepts (e.g. a trunk build skips the NextN blocks it does not emit).
+    void validate_hadamard(const std::function<bool(const std::string&)>& in_scope) const;
     bool has_hadamard() const {
         return m_hadamard_block != 0;
     }
