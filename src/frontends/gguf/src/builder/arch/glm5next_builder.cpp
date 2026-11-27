@@ -232,6 +232,13 @@ public:
         return v == "1" || v == "true" || v == "YES" || v == "yes";
     }
 
+    // Default-on switches: on unless the variable is set to "0" (OV_GGUF_HC_PRE_FUSED / _POST_FUSED, measured on
+    // the B390 real 45-layer model at -1.67 ms/token together).
+    static bool env_off(const char* name) {
+        const char* v = std::getenv(name);
+        return v != nullptr && std::string(v) == "0";
+    }
+
     static bool env_flag(const char* name) {
         const char* v = std::getenv(name);
         return v != nullptr && *v != '\0' && std::string(v) != "0";
@@ -353,7 +360,7 @@ private:
         const auto tag = p + "hc_" + kind;
         // OV_GGUF_HC_PRE_FUSED=1: the whole pre side (RMS, hc_fn projection, mix, pre-weighted sum) as one
         // HyperConnectionPre op, so a plugin can run each mHC site as one launch instead of 7-9 tiny ones.
-        if (const char* f = std::getenv("OV_GGUF_HC_PRE_FUSED"); f && *f && std::string(f) != "0") {
+        if (!env_off("OV_GGUF_HC_PRE_FUSED")) {
             const int64_t M = (2 + m_hc) * m_hc;
             auto op = std::make_shared<ov::op::internal::HyperConnectionPre>(
                 h,
@@ -402,7 +409,7 @@ private:
     Out hc_post(const Out& y, const Out& h, const Mix& mix) {
         // OV_GGUF_HC_POST_FUSED=1: the post side as one HyperConnectionPost op (out[d] = y post[d] +
         // sum_s comb[s][d] h[s]) instead of MatMul + Multiply + Add per site
-        if (const char* f = std::getenv("OV_GGUF_HC_POST_FUSED"); f && *f && std::string(f) != "0")
+        if (!env_off("OV_GGUF_HC_POST_FUSED"))
             return std::make_shared<ov::op::internal::HyperConnectionPost>(reshape(y, {1, -1, m_cfg.n_embd}),
                                                                            h,
                                                                            mix.post_v,

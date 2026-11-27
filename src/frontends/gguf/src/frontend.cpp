@@ -5,6 +5,7 @@
 #include "openvino/frontend/gguf/frontend.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 
@@ -192,7 +193,40 @@ bool FrontEnd::supported_impl(const std::vector<ov::Any>& variants) const {
     return false;
 }
 
+namespace {
+// OV_GGUF_DEMO=glm5next: the measured GLM-5.3-Flash B390 demo configuration as one switch. It sets each variable
+// below only when it is not already set (an explicit value, including "0", wins), before conversion, so the GPU
+// plugin options read at compile time in the same process see them too.
+void apply_demo_profile() {
+    const char* demo = std::getenv("OV_GGUF_DEMO");
+    if (!demo || std::string(demo) != "glm5next")
+        return;
+    static const char* const defaults[][2] = {
+        {"OV_GGUF_RAW_BLOCKS", "1"},
+        {"OV_GPU_WRAP_CONSTANTS", "1"},
+        {"OV_GPU_GATHERMATMUL_T1", "1"},
+        {"OV_GPU_GATHERMATMUL_U1", "1"},
+        {"GLM5NEXT_PUBLIC_DSA", "1"},
+        {"OV_GGUF_Q1_DENSE_U2", "1"},
+        {"OV_GPU_NO_HFC_FUSION", "1"},
+        {"OV_GGUF_HC_PRE_FUSED", "1"},
+        {"OV_GGUF_HC_POST_FUSED", "1"},
+        {"OV_GPU_GATHERMATMUL_SHARED_Q", "1"},
+    };
+    for (const auto& kv : defaults) {
+        if (std::getenv(kv[0]) != nullptr)
+            continue;
+#ifdef _WIN32
+        _putenv_s(kv[0], kv[1]);
+#else
+        setenv(kv[0], kv[1], 0);
+#endif
+    }
+}
+}  // namespace
+
 InputModel::Ptr FrontEnd::load_impl(const std::vector<ov::Any>& variants) const {
+    apply_demo_profile();
     FRONT_END_GENERAL_CHECK(!variants.empty(),
                             "GGUF Frontend requires at least one parameter in model representation.");
 
