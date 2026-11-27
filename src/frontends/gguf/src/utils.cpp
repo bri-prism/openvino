@@ -151,6 +151,99 @@ Output<Node> NodeContext::get_rank3_activation(const Output<Node>& input) const 
     return output;
 }
 
+namespace {
+// BOFT-style butterfly orthogonal rotation of a block of `block` features: log2(block) stages; stage s pairs
+// features i and i + 2^s inside groups of 2^(s+1) and applies a 2x2 rotation y0 = c x0 - s x1, y1 = s x0 + c x1
+// with its own angle per pair. Angles are a fixed pseudo-random function of (block, stage, pair), standing in for
+// trained BOFT factors (timing experiments, OV_GGUF_ROT_KIND=boft_*).
+double boft_angle(int64_t block, int64_t stage, int64_t pair) {
+    uint64_t h = static_cast<uint64_t>(block) * 0x9E3779B97F4A7C15ull ^
+                 static_cast<uint64_t>(stage) * 0xBF58476D1CE4E5B9ull ^
+                 static_cast<uint64_t>(pair) * 0x94D049BB133111EBull;
+    h ^= h >> 31;
+    h *= 0xD6E8FEB86659FD93ull;
+    h ^= h >> 32;
+    return static_cast<double>(h % 1000003ull) / 1000003.0 * 6.283185307179586;
+}
+
+// Composed block x block matrix M of the butterfly, so that y = x M for a row vector x.
+std::vector<float> boft_matrix(int64_t block) {
+    std::vector<double> m(static_cast<size_t>(block * block), 0.0);
+    for (int64_t r = 0; r < block; ++r)
+        m[r * block + r] = 1.0;
+    for (int64_t s = 0, stride = 1; stride < block; ++s, stride <<= 1) {
+        for (int64_t r = 0; r < block; ++r) {
+            double* row = &m[r * block];
+            for (int64_t g = 0; g < block / (2 * stride); ++g)
+                for (int64_t j = 0; j < stride; ++j) {
+                    const int64_t i0 = g * 2 * stride + j, i1 = i0 + stride;
+                    const double a = boft_angle(block, s, g * stride + j), c = std::cos(a), sn = std::sin(a);
+                    const double x0 = row[i0], x1 = row[i1];
+                    row[i0] = c * x0 - sn * x1;
+                    row[i1] = sn * x0 + c * x1;
+                }
+        }
+    }
+    return std::vector<float>(m.begin(), m.end());
+}
+
+ov::Output<ov::Node> boft_rotate(ov::Output<ov::Node> x, int64_t block, bool matrix) {
+    using namespace ov::op;
+    const auto ci64 = [](const std::vector<int64_t>& v) {
+        return v0::Constant::create(ov::element::i64, {v.size()}, v);
+    };
+    if (matrix) {
+        auto m = v0::Constant::create(ov::element::f32,
+                                      {static_cast<size_t>(block), static_cast<size_t>(block)},
+                                      boft_matrix(block));
+        return std::make_shared<v0::MatMul>(x, std::make_shared<v1::ConvertLike>(m, x), false, false);
+    }
+    for (int64_t s = 0, stride = 1; stride < block; ++s, stride <<= 1) {
+        const int64_t groups = block / (2 * stride);
+        std::vector<float> cs(static_cast<size_t>(block / 2)), sn(cs.size());
+        for (int64_t g = 0; g < groups; ++g)
+            for (int64_t j = 0; j < stride; ++j) {
+                const double a = boft_angle(block, s, g * stride + j);
+                cs[g * stride + j] = static_cast<float>(std::cos(a));
+                sn[g * stride + j] = static_cast<float>(std::sin(a));
+            }
+        const ov::Shape cshape{static_cast<size_t>(groups), 1, static_cast<size_t>(stride)};
+        auto c = std::make_shared<v1::ConvertLike>(v0::Constant::create(ov::element::f32, cshape, cs), x);
+        auto si = std::make_shared<v1::ConvertLike>(v0::Constant::create(ov::element::f32, cshape, sn), x);
+        auto r = std::make_shared<v1::Reshape>(x, ci64({-1, groups, 2, stride}), false);
+        auto parts = std::make_shared<v1::Split>(r, v0::Constant::create(ov::element::i64, {}, {2}), 2);
+        auto x0 = parts->output(0), x1 = parts->output(1);
+        auto y0 = std::make_shared<v1::Subtract>(std::make_shared<v1::Multiply>(x0, c),
+                                                 std::make_shared<v1::Multiply>(x1, si));
+        auto y1 =
+            std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(x0, si), std::make_shared<v1::Multiply>(x1, c));
+        auto cat = std::make_shared<v0::Concat>(ov::OutputVector{y0, y1}, 2);
+        x = std::make_shared<v1::Reshape>(cat, ci64({-1, block}), false);
+    }
+    return x;
+}
+}  // namespace
+
+// Expert-input rotation experiment (OV_GGUF_EXPERT_ROT): Hadamard over blocks of `hblock` features (FWHT), then,
+// when boft_block > 0, a BOFT-style composed block-diagonal rotation over blocks of `boft_block`. Last axis only.
+ov::Output<ov::Node> rotate_last_axis(const NodeContext& context,
+                                      ov::Output<ov::Node> x,
+                                      int64_t hblock,
+                                      int64_t boft_block) {
+    using namespace ov::op;
+    const auto ci64 = [](const std::vector<int64_t>& v) {
+        return v0::Constant::create(ov::element::i64, {v.size()}, v);
+    };
+    auto orig = std::make_shared<v3::ShapeOf>(x, ov::element::i64);
+    ov::Output<ov::Node> r = std::make_shared<v1::Reshape>(x, ci64({-1, hblock}), false);
+    r = hadamard_butterfly(r, hblock, &context, false);
+    if (boft_block > 0) {
+        r = std::make_shared<v1::Reshape>(r, ci64({-1, boft_block}), false);
+        r = boft_rotate(r, boft_block, true);
+    }
+    return std::make_shared<v1::Reshape>(r, orig, false);
+}
+
 ov::Output<ov::Node> apply_hadamard(const NodeContext& context, ov::Output<ov::Node> input, bool matrix_form) {
     const auto block = context.get_attribute<int64_t>("hadamard_block", 0);
     if (block == 0)
@@ -165,11 +258,22 @@ ov::Output<ov::Node> apply_hadamard(const NodeContext& context, ov::Output<ov::N
     const auto pattern = [&](const std::vector<int64_t>& dims) {
         return context.get_constant(ov::element::i64, {dims.size()}, dims);
     };
+    // OV_GGUF_ROT_KIND experiments: boft_matrix / boft_butterfly rotate each block with a BOFT-style butterfly
+    // (composed matrix vs factored stages); hadamard_matrix / hadamard_fwht force the Hadamard form.
+    const auto rot_kind = context.get_attribute<std::string>("rot_kind", "");
+    if (rot_kind == "boft_matrix" || rot_kind == "boft_butterfly") {
+        auto orig = std::make_shared<v3::ShapeOf>(input, ov::element::i64);
+        auto flat = std::make_shared<v1::Reshape>(input, pattern({-1, block}), false);
+        auto rot = boft_rotate(flat, block, rot_kind == "boft_matrix");
+        return std::make_shared<v1::Reshape>(rot, orig, false);
+    }
+    if (rot_kind == "hadamard_matrix")
+        matrix_form = true;
     const auto heads = context.get_attribute<std::vector<int64_t>>("hadamard_gdn_heads", {});
     const auto signs = context.get_attribute<ov::Tensor>("hadamard_signs", ov::Tensor{});
     const bool inverse = context.get_attribute<bool>("hadamard_inverse", false);
     const bool use_matrix =
-        (matrix_form || inverse) && block >= 256 &&
+        rot_kind != "hadamard_fwht" && (matrix_form || inverse) && (block >= 256 || rot_kind == "hadamard_matrix") &&
         (input.get_element_type() == ov::element::f32 || input.get_element_type() == ov::element::f16);
     auto* cached = context.get_hadamard_cache_entry(input, block, inverse, use_matrix, heads, signs);
     if (cached && cached->get_node())

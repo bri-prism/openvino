@@ -66,6 +66,10 @@ std::shared_ptr<ov::Node> get_dimensions(const ov::Output<ov::Node>& output, con
 // x / max(sqrt(sum(x^2, -1)), eps), matching ggml's l2_norm.
 ov::Output<ov::Node> make_l2_norm(const ov::Output<ov::Node>& x, float eps);
 
+ov::Output<ov::Node> rotate_last_axis(const NodeContext& context,
+                                      ov::Output<ov::Node> x,
+                                      int64_t hblock,
+                                      int64_t boft_block);
 ov::Output<ov::Node> apply_hadamard(const NodeContext& context, ov::Output<ov::Node> input, bool matrix_form = false);
 void decompose_hadamard(ov::Output<ov::Node> input);
 

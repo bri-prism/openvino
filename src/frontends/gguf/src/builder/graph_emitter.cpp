@@ -5,6 +5,7 @@
 #include "graph_emitter.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 
 #include "gguf_builder_decoder.hpp"
 #include "op_table.hpp"
@@ -109,6 +110,23 @@ std::string GraphEmitter::add_op(const std::string& op_type,
                                                                width / m_hadamard_v_heads};
         }
     }
+    // OV_GGUF_ROT_KIND=hadamard_fwht|hadamard_matrix|boft_matrix|boft_butterfly (timing experiments): add an online
+    // block rotation of the activations before MUL_MATs; OV_GGUF_ROT_SITES=head (LM head only, default) or all;
+    // OV_GGUF_ROT_BLOCK (default 128). The weights are NOT counter-rotated, so logits change: speed only.
+    if (const char* rk = std::getenv("OV_GGUF_ROT_KIND");
+        rk && op_type == "GGML_OP_MUL_MAT" && !inputs.empty() && !attrs.count("hadamard_block")) {
+        const char* sites = std::getenv("OV_GGUF_ROT_SITES");
+        const bool all = sites && std::string(sites) == "all";
+        const char* bs = std::getenv("OV_GGUF_ROT_BLOCK");
+        const int64_t block = bs ? std::stoll(bs) : 128;
+        const auto width = value(inputs[0]).get_partial_shape().rbegin()->get_length();
+        if ((all || inputs[0] == "output.weight") && width % block == 0) {
+            attrs["hadamard_block"] = block;
+            attrs["rot_kind"] = std::string(rk);
+        }
+    }
+    if (const char* er = std::getenv("OV_GGUF_EXPERT_ROT"); er && op_type == "GGML_OP_MUL_MAT_ID")
+        attrs["expert_rot"] = std::string(er);
     GgufOp op;
     op.op_type = op_type;
     op.name = name;

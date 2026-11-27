@@ -412,6 +412,14 @@ OutputVector translate_mul_mat_id(const NodeContext& context) {
     if (activations.get_element_type() != ov::element::f32) {
         activations = std::make_shared<ov::op::v0::Convert>(activations, ov::element::f32);
     }
+    // OV_GGUF_EXPERT_ROT experiment (timing only, weights not counter-rotated): rotate the expert input's last axis
+    // with Hadamard-512 (h512) or Hadamard-512 followed by BOFT 64x64 blocks (h512_boft64).
+    if (const auto rot = context.get_attribute<std::string>("expert_rot", ""); !rot.empty()) {
+        const auto& aps = activations.get_partial_shape();
+        const int64_t width = aps[aps.size() - 1].get_length();
+        if (width % 512 == 0)
+            activations = rotate_last_axis(context, activations, 512, rot == "h512_boft64" ? 64 : 0);
+    }
     auto ids = context.get_input(2);
     if (ids.get_element_type() != ov::element::i32 && ids.get_element_type() != ov::element::i64) {
         ids = std::make_shared<ov::op::v0::Convert>(ids, ov::element::i32);
