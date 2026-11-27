@@ -304,7 +304,12 @@ private:
         const float s = 1.f / std::sqrt(static_cast<float>(b));
         for (int64_t r = 0; r < b; ++r)
             for (int64_t c = 0; c < b; ++c)
-                h[r * b + c] = (__builtin_popcountll(static_cast<uint64_t>(r & c)) & 1) ? -s : s;
+            {
+                int parity = 0;  // parity of popcount(r & c), portable (no __builtin_popcountll on MSVC)
+                for (uint64_t v = static_cast<uint64_t>(r & c); v; v &= v - 1)
+                    parity ^= 1;
+                h[r * b + c] = parity ? -s : s;
+            }
         auto x = val(lat);
         auto sg = std::make_shared<ov::op::v1::ConvertLike>(std::make_shared<ov::op::v0::Constant>(signs), x);
         auto shape = std::make_shared<ov::op::v3::ShapeOf>(x, ov::element::i64);
