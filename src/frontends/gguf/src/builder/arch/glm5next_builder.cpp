@@ -40,6 +40,7 @@
 #include "openvino/op/logical_and.hpp"
 #include "openvino/op/logical_or.hpp"
 #include "openvino/op/convert_like.hpp"
+#include "openvino/op/hyper_connection_post.hpp"
 #include "openvino/op/hyper_connection_pre.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/maximum.hpp"
@@ -238,6 +239,8 @@ private:
         std::string y;  // [1, 1, T, E] pre-weighted sum of the streams
         Out post;       // [1, T, hc, 1]
         Out comb;       // [1, T, hc(dst), hc(src)]
+        Out post_v;     // [1, T, hc]
+        Out comb_sd;    // [1, T, hc(src), hc(dst)], HyperConnectionPost's layout
     };
 
     void read_hparams() {
@@ -361,6 +364,8 @@ private:
             Mix mix;
             mix.y = reg(tag + "_pre", reshape(op->output(0), {1, 1, -1, m_cfg.n_embd}));
             mix.post = reshape(op->output(1), {1, -1, m_hc, 1});
+            mix.post_v = reshape(op->output(1), {1, -1, m_hc});
+            mix.comb_sd = op->output(2);
             // comb [src][dst] -> [dst][src] for the post MatMul over src
             mix.comb = transpose(op->output(2), {0, 1, 3, 2});
             return mix;
@@ -381,6 +386,8 @@ private:
         auto pre = reshape(slice_last(c, 0, m_hc), {1, -1, m_hc, 1});
         Mix mix;
         mix.post = reshape(slice_last(c, m_hc, 2 * m_hc), {1, -1, m_hc, 1});
+        mix.post_v = reshape(slice_last(c, m_hc, 2 * m_hc), {1, -1, m_hc});
+        mix.comb_sd = reshape(slice_last(c, 2 * m_hc, (2 + m_hc) * m_hc), {1, -1, m_hc, m_hc});
         // comb is [src][dst]; transpose to [dst][src] so the post mix is a plain MatMul over src.
         mix.comb = transpose(reshape(slice_last(c, 2 * m_hc, (2 + m_hc) * m_hc), {1, -1, m_hc, m_hc}), {0, 1, 3, 2});
         auto y = std::make_shared<ov::op::v1::ReduceSum>(std::make_shared<ov::op::v1::Multiply>(h, pre), ci64({2}), false);
@@ -390,6 +397,13 @@ private:
 
     // out[dst] = y * post[dst] + sum_src comb[src][dst] * h[src]
     Out hc_post(const Out& y, const Out& h, const Mix& mix) {
+        // OV_GGUF_HC_POST_FUSED=1: the post side as one HyperConnectionPost op (out[d] = y post[d] +
+        // sum_s comb[s][d] h[s]) instead of MatMul + Multiply + Add per site
+        if (const char* f = std::getenv("OV_GGUF_HC_POST_FUSED"); f && *f && std::string(f) != "0")
+            return std::make_shared<ov::op::internal::HyperConnectionPost>(reshape(y, {1, -1, m_cfg.n_embd}),
+                                                                           h,
+                                                                           mix.post_v,
+                                                                           mix.comb_sd);
         auto y4 = reshape(y, {1, -1, 1, m_cfg.n_embd});
         auto mixed = std::make_shared<ov::op::v0::MatMul>(mix.comb, h);  // [1, T, dst, E]
         return std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::Multiply>(y4, mix.post), mixed);
