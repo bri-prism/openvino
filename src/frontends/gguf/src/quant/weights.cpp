@@ -208,6 +208,43 @@ std::shared_ptr<ov::Node> make_compressed(const WeightTensors& tensors, ov::elem
     auto final_shape_node =
         std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{orig_shape.size()}, orig_shape);
 
+    static const bool q1_dense_u2 = [] {
+        const char* v = std::getenv("OV_GGUF_Q1_DENSE_U2");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (et == ov::element::u1 && q1_dense_u2 && orig_shape.size() == 2) {
+        // Experiment (OV_GGUF_Q1_DENSE_U2=1): a dense (rank-2) binary weight re-packed exactly as u2 codes {0, 2} with
+        // zero point 1 and the original per-group scale: (2 - 1) * s = +s, (0 - 1) * s = -s. GPU FullyConnected has
+        // u2 kernels and no u1 kernel, so this keeps dense binary layers compressed (2 bits) instead of letting them
+        // fall back to f16. The frontend's u1 is MSB-first within a byte (fill_q1_0), OpenVINO's u2 LSB-first.
+        static const std::array<uint16_t, 256> lut = [] {
+            std::array<uint16_t, 256> t{};
+            for (int b = 0; b < 256; ++b) {
+                uint16_t v = 0;
+                for (int j = 0; j < 8; ++j)
+                    if ((b >> (7 - j)) & 1)
+                        v |= static_cast<uint16_t>(2u << (2 * j));
+                t[b] = v;  // element j of the u1 byte -> u2 element j of a 16-bit (2-byte, little-endian) word
+            }
+            return t;
+        }();
+        ov::Tensor u2 = make_weight_tensor(ov::element::u2, orig_shape);
+        const auto* src = static_cast<const uint8_t*>(tensors.weight.data());
+        auto* dst = static_cast<uint8_t*>(u2.data());
+        const size_t nbytes = tensors.weight.get_byte_size();
+        OPENVINO_ASSERT(u2.get_byte_size() == 2 * nbytes, "[GGUF] Q1 dense u2: size mismatch");
+        ov::parallel_for(nbytes, [&](size_t i) {
+            const uint16_t v = lut[src[i]];
+            dst[2 * i] = static_cast<uint8_t>(v & 0xFF);
+            dst[2 * i + 1] = static_cast<uint8_t>(v >> 8);
+        });
+        WeightTensors repacked;
+        repacked.weight = u2;
+        repacked.scales = tensors.scales;
+        repacked.zero_point = ov::Tensor(ov::element::u8, tensors.scales.get_shape());
+        std::memset(repacked.zero_point.data(), 1, repacked.zero_point.get_byte_size());
+        return make_compressed(repacked, ov::element::u2, explicit_f32);
+    }
     if (et == ov::element::u1) {
         // Binary value (2b - 1) * s written as the standard decompression (b - 0.5) * (2s): a scalar zero point
         // and per-group scales, so plugins see an ordinary u1 compressed weight. Doubling a scale is exact.
