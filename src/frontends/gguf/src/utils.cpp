@@ -302,6 +302,8 @@ ov::Output<ov::Node> apply_hadamard(const NodeContext& context, ov::Output<ov::N
     const auto heads = context.get_attribute<std::vector<int64_t>>("hadamard_gdn_heads", {});
     const auto signs = context.get_attribute<ov::Tensor>("hadamard_signs", ov::Tensor{});
     const bool inverse = context.get_attribute<bool>("hadamard_inverse", false);
+    const bool dhd = context.get_attribute<bool>("hadamard_dhd", false);
+    FRONT_END_OP_CONVERSION_CHECK(!(dhd && inverse), "D H D Hadamard has no separate inverse form");
     const bool use_matrix =
         !kron && rot_kind != "hadamard_fwht" && (matrix_form || inverse) && (block >= 256 || rot_kind == "hadamard_matrix") &&
         (input.get_element_type() == ov::element::f32 || input.get_element_type() == ov::element::f16);
@@ -346,7 +348,7 @@ ov::Output<ov::Node> apply_hadamard(const NodeContext& context, ov::Output<ov::N
         input = kron ? hadamard_kron(context, input, block) : hadamard_butterfly(input, block, &context, block == 1024);
         input = std::make_shared<v1::Reshape>(input, original, false);
     }
-    if (signs && inverse)
+    if (signs && (inverse || dhd))
         input = std::make_shared<v1::Multiply>(input, sign_node);
     if (cached)
         *cached = input;

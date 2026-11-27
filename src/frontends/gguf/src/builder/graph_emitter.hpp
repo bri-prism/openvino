@@ -120,6 +120,7 @@ private:
     // ops (or tied, e.g. MQA tie-V) is emitted once.
     std::set<std::string> m_emitted_weights;
     int64_t m_hadamard_block = 0;
+    bool m_hadamard_dhd = false;  // sign_mode explicit_dhd: x -> D H D per block (D on both sides of H)
     int64_t m_hadamard_v_heads = 0;
     int64_t m_hadamard_k_heads = 0;
     std::set<std::string> m_hadamard_weights;

@@ -91,12 +91,15 @@ std::string GraphEmitter::add_op(const std::string& op_type,
                                  int op_case,
                                  std::map<std::string, ov::Any> attrs,
                                  std::vector<std::string> extra_outputs) {
-    if (!inputs.empty() && ((op_type == "GGML_OP_MUL_MAT" && m_hadamard_weights.count(inputs[0])) ||
+    if (!inputs.empty() && (((op_type == "GGML_OP_MUL_MAT" || op_type == "GGML_OP_MUL_MAT_ID") &&
+                             m_hadamard_weights.count(inputs[0])) ||
                             (op_type == "GGML_OP_GET_ROWS" && m_hadamard_inverse_weights.count(inputs[0])))) {
         m_hadamard_consumed.insert(inputs[0]);
         const auto width = value(inputs[0]).get_partial_shape().rbegin()->get_length();
         attrs["hadamard_block"] = m_hadamard_block;
         attrs["hadamard_inverse"] = op_type == "GGML_OP_GET_ROWS";
+        if (m_hadamard_dhd)
+            attrs["hadamard_dhd"] = true;
         if (!m_hadamard_signs.empty()) {
             OPENVINO_ASSERT(m_hadamard_signs.count(width), "[GGUF] missing Hadamard signs for width ", width);
             attrs["hadamard_signs"] = m_hadamard_signs.at(width);
@@ -214,8 +217,12 @@ void GraphEmitter::configure_hadamard(const std::map<std::string, GGUFMetaData>&
                         "[GGUF] latent tied embedding requires Hadamard version 2");
     }
     const auto& mode = required_metadata<std::string>(config, prefix + "sign_mode");
-    OPENVINO_ASSERT(mode == "identity" || mode == "explicit", "[GGUF] unsupported Hadamard sign_mode");
-    if (mode == "explicit") {
+    OPENVINO_ASSERT(mode == "identity" || mode == "explicit" || mode == "explicit_dhd",
+                    "[GGUF] unsupported Hadamard sign_mode");
+    // explicit_dhd: the same sign vector D on both sides of H (R = D H D, symmetric and self-inverse), as trained
+    // weights stored in the rotated basis W = R_in Q expect; explicit: D then H
+    m_hadamard_dhd = mode == "explicit_dhd";
+    if (mode == "explicit" || mode == "explicit_dhd") {
         const auto& widths = required_metadata<ov::Tensor>(config, prefix + "sign_widths");
         const auto& values = required_metadata<ov::Tensor>(config, prefix + "sign_values");
         OPENVINO_ASSERT(widths.get_element_type() == ov::element::i32 && widths.get_size() > 0,
@@ -242,7 +249,9 @@ void GraphEmitter::configure_hadamard(const std::map<std::string, GGUFMetaData>&
     for (const auto& names : {m_hadamard_weights, m_hadamard_inverse_weights})
         for (const auto& name : names) {
             const auto& shape = weight_shape(name);
-            OPENVINO_ASSERT(shape.size() == 2, "[GGUF] Hadamard requires matrix weights: ", name);
+            OPENVINO_ASSERT(shape.size() == 2 || (shape.size() == 3 && !m_hadamard_inverse_weights.count(name)),
+                            "[GGUF] Hadamard requires matrix or stacked-expert weights: ",
+                            name);
             const auto width = shape.back();
             OPENVINO_ASSERT(width > 0 && width % m_hadamard_block == 0 &&
                                 (m_hadamard_signs.empty() || m_hadamard_signs.count(width)),
