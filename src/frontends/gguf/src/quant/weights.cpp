@@ -749,13 +749,14 @@ std::shared_ptr<ov::Node> make_weight_node(const WeightTensors& tensors,
         const char* v = std::getenv("OV_GGUF_HOLDS_INT8");
         return v != nullptr && v[0] == '1';
     }();
-    // OV_GGUF_HEAD_INT8=1: the same requantization for the output head (output.weight) only.
+    // OV_GGUF_HEAD_INT8=1: the same requantization for the output head only: the tensor named output.weight, not the
+    // per-layer *.attn_output.weight / *_output.weight projections.
     static const bool head_int8 = [] {
         const char* v = std::getenv("OV_GGUF_HEAD_INT8");
         return v != nullptr && v[0] == '1';
     }();
     const ov::Tensor& pw = tensors.weight;
-    if (format.is_plain() && (holds_int8 || (head_int8 && name.find("output.weight") != std::string::npos)) && (pw.get_element_type() == ov::element::bf16 || pw.get_element_type() == ov::element::f16) &&
+    if (format.is_plain() && (holds_int8 || (head_int8 && name.rfind("output.weight", 0) == 0)) && (pw.get_element_type() == ov::element::bf16 || pw.get_element_type() == ov::element::f16) &&
         pw.get_shape().size() == 2 && pw.get_size() >= (size_t{1} << 20) && name.find("token_embd") == std::string::npos) {
         // Experiment (OV_GGUF_HOLDS_INT8=1): a high-precision 2-D weight requantized at load to per-row symmetric INT8,
         // value q * s with s = max|w| / 127 per output row, as an ordinary compressed weight (i8 Constant, f16 [rows, 1]
