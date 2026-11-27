@@ -334,6 +334,49 @@ private:
         return dot != std::string::npos && std::stoi(name.substr(4, dot - 4)) >= m_cfg.n_layer;
     }
 
+    // Per-head matmul out[h] = act[h] W[h]^T (act [H, T, K], W [H, rows, K]) as ONE MUL_MAT_ID with every head
+    // selected for every token (heads as "experts", GatherMatmul's per-slot [K, T, cols] layout in and out), so a
+    // compressed per-head weight (the MLA k_b / v_b) runs in the compressed expert kernel instead of being expanded
+    // for a batched MatMul. OV_GGUF_MLA_HEAD_GATHER=1 does this for compressed weights only; =all for any storage.
+    Out head_gemm(const std::string& w, const Out& act, int64_t H, int64_t rows, int64_t cols, const std::string& name) {
+        const char* f = std::getenv("OV_GGUF_MLA_HEAD_GATHER");
+        const std::string mode = f ? f : "";
+        bool use = mode == "all";
+        if (mode == "1") {
+            m_emit.add_weight(w);
+            auto node = m_emit.value(w).get_node_shared_ptr();
+            if (ov::is_type<ov::op::v0::Convert>(node))
+                node = node->input_value(0).get_node_shared_ptr();
+            if (auto gc = ov::as_type_ptr<GGUFConstant>(node)) {
+                const auto t = gc->qtype();
+                use = !(t == GGUF_TYPE_F32 || t == GGUF_TYPE_F16 || t == GGUF_TYPE_BF16);
+            }
+        }
+        if (!use)
+            return std::make_shared<ov::op::v0::MatMul>(act, reshape(weight(w), {H, rows, cols}), false, true);
+        m_emit.add_weight(w);
+        // ids [T, H] = 0..H-1 on every row
+        auto tdim = std::make_shared<ov::op::v8::Gather>(std::make_shared<ov::op::v3::ShapeOf>(act, ov::element::i64),
+                                                         ov::op::v0::Constant::create(ov::element::i64, {1}, {1}),
+                                                         ov::op::v0::Constant::create(ov::element::i64, {}, {0}));
+        std::vector<int32_t> hv(static_cast<size_t>(H));
+        for (int64_t i = 0; i < H; ++i)
+            hv[static_cast<size_t>(i)] = static_cast<int32_t>(i);
+        auto heads = ov::op::v0::Constant::create(ov::element::i32, {static_cast<size_t>(H)}, hv);
+        auto ids = std::make_shared<ov::op::v3::Broadcast>(
+            heads,
+            std::make_shared<ov::op::v0::Concat>(
+                ov::OutputVector{tdim, ov::op::v0::Constant::create(ov::element::i64, {1}, {H})}, 0));
+        reg(name + "_act", act);
+        reg(name + "_ids", reshape(ids, {1, 1, -1, H}));
+        auto out = m_emit.add_op("GGML_OP_MUL_MAT_ID",
+                                 name,
+                                 {w, name + "_act", name + "_ids"},
+                                 0,
+                                 {{"moe_kt_in", true}, {"moe_kt_out", true}});
+        return val(out);  // [H, T, rows]
+    }
+
     std::string reg(const std::string& name, const Out& v) {
         OPENVINO_ASSERT(!m_emit.graph()->values->count(name), "[GGUF] glm5next: duplicate value ", name);
         (*m_emit.graph()->values)[name] = v;
@@ -714,8 +757,7 @@ private:
         auto att = std::make_shared<ov::op::v17::SparseAttention>(
             ov::OutputVector{q4, kv, kv, sai->output(0), sai->output(1), key_length, reshape(scale, {1})}, R, 1, true);
         auto o_lat = reshape(transpose(att, {1, 0, 2, 3}), {H, -1, L});  // [B, H, T, L] -> [H, B*T, L]
-        auto wv_b = reshape(weight(p + "attn_v_b.weight"), {H, Dv, L});
-        auto o = std::make_shared<ov::op::v0::MatMul>(o_lat, wv_b, false, true);  // [H, T, Dv]
+        auto o = head_gemm(p + "attn_v_b.weight", o_lat, H, Dv, L, p + "mla_vb");  // [H, T, Dv]
         const auto merged = reg(p + "kqv_out", reshape(transpose(o, {1, 0, 2}), {1, 1, -1, H * Dv}));
         return mm(p + "attn_output.weight", merged, p + "attn_out");
     }
@@ -734,8 +776,7 @@ private:
                                   : cache_rows(il, "k", lat, L);  // [B,1,Tc,L] / [Tc, L]
 
         // absorb wk_b: q_abs[h] = q[h] wk_b[h]^T   (wk_b [H, L, Dh])
-        auto wk_b = reshape(weight(p + "attn_k_b.weight"), {H, L, Dh});
-        auto q_abs = std::make_shared<ov::op::v0::MatMul>(q, wk_b, false, true);  // [H, T, L]
+        auto q_abs = head_gemm(p + "attn_k_b.weight", q, H, L, Dh, p + "mla_kb");  // [H, T, L]
         if (public_dsa)
             return mla_public_dsa(il, x, qr, q_abs, C);
         auto scores = std::make_shared<ov::op::v0::MatMul>(q_abs, C, false, true);  // [H, T, Tc]
@@ -749,8 +790,7 @@ private:
         s = std::make_shared<ov::op::v1::Add>(s, std::make_shared<ov::op::v1::Select>(live, mask, cf32(0.0f)));
         auto prob = std::make_shared<ov::op::v1::Select>(live, std::make_shared<ov::op::v8::Softmax>(s, -1), cf32(0.0f));
         auto o_lat = std::make_shared<ov::op::v0::MatMul>(prob, C);  // [H, T, L]
-        auto wv_b = reshape(weight(p + "attn_v_b.weight"), {H, Dv, L});
-        auto o = std::make_shared<ov::op::v0::MatMul>(o_lat, wv_b, false, true);  // [H, T, Dv]
+        auto o = head_gemm(p + "attn_v_b.weight", o_lat, H, Dv, L, p + "mla_vb");  // [H, T, Dv]
         const auto merged = reg(p + "kqv_out", reshape(transpose(o, {1, 0, 2}), {1, 1, -1, H * Dv}));
         return mm(p + "attn_output.weight", merged, p + "attn_out");
     }
