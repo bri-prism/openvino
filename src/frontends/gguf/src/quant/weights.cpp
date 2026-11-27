@@ -1160,7 +1160,13 @@ std::shared_ptr<ov::Node> make_weight_node(const ov::Tensor& data,
 // OV_GGUF_RAW_BLOCKS=1 keeps PTQ1_0 and Q1_0 expert weights as raw blocks; =ptq1_0 or =q1_0 keeps only that type.
 // MoE expert tensors (ffn_{gate,up,down}_exps.weight); other rank-3 weights (MLA attn_k_b / attn_v_b) keep the decoded path.
 static bool is_expert_weight(const std::string& name) {
-    return name.find("_exps.") != std::string::npos;
+    if (name.find("_exps.") != std::string::npos)
+        return true;
+    // With OV_GGUF_MLA_HEAD_GATHER the MLA k_b / v_b per-head weights are MUL_MAT_ID operands too (heads as experts),
+    // so they can take the raw-block expert path as well.
+    const char* hg = std::getenv("OV_GGUF_MLA_HEAD_GATHER");
+    return hg && *hg && std::string(hg) != "0" &&
+           (name.find(".attn_k_b.") != std::string::npos || name.find(".attn_v_b.") != std::string::npos);
 }
 
 static bool raw_expert_blocks_enabled(GgufTensorType type) {
