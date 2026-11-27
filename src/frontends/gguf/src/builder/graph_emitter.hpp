@@ -96,6 +96,19 @@ public:
     bool has_hadamard() const {
         return m_hadamard_block != 0;
     }
+    // prism.hadamard.mla_latent: the trained MLA kv_b_proj carries R = D H D on its latent input, so the builder
+    // rotates the normalized kv latent once (before the cache and the k_b / v_b paths) instead of any k_b / v_b input.
+    bool hadamard_mla_latent() const {
+        return m_hadamard_mla_latent;
+    }
+    int64_t hadamard_block() const {
+        return m_hadamard_block;
+    }
+    // Sign vector for an input width (empty tensor when the mode carries no signs).
+    ov::Tensor hadamard_signs(int64_t width) const {
+        const auto it = m_hadamard_signs.find(width);
+        return it == m_hadamard_signs.end() ? ov::Tensor{} : it->second;
+    }
     bool has_grouped_hadamard_gdn() const {
         return m_hadamard_v_heads > 0;
     }
@@ -121,6 +134,7 @@ private:
     std::set<std::string> m_emitted_weights;
     int64_t m_hadamard_block = 0;
     bool m_hadamard_dhd = false;  // sign_mode explicit_dhd: x -> D H D per block (D on both sides of H)
+    bool m_hadamard_mla_latent = false;
     int64_t m_hadamard_v_heads = 0;
     int64_t m_hadamard_k_heads = 0;
     std::set<std::string> m_hadamard_weights;

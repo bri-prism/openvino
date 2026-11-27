@@ -222,6 +222,15 @@ void GraphEmitter::configure_hadamard(const std::map<std::string, GGUFMetaData>&
     // explicit_dhd: the same sign vector D on both sides of H (R = D H D, symmetric and self-inverse), as trained
     // weights stored in the rotated basis W = R_in Q expect; explicit: D then H
     m_hadamard_dhd = mode == "explicit_dhd";
+    m_hadamard_mla_latent = flag(prefix + "mla_latent");
+    if (m_hadamard_mla_latent) {
+        OPENVINO_ASSERT(m_hadamard_dhd, "[GGUF] prism.hadamard.mla_latent requires sign_mode explicit_dhd");
+        for (const auto& name : m_hadamard_weights)
+            OPENVINO_ASSERT(name.find(".attn_k_b.") == std::string::npos && name.find(".attn_v_b.") == std::string::npos,
+                            "[GGUF] with mla_latent the latent carries the rotation; ",
+                            name,
+                            " must not be a Hadamard input site (it would apply R twice)");
+    }
     if (mode == "explicit" || mode == "explicit_dhd") {
         const auto& widths = required_metadata<ov::Tensor>(config, prefix + "sign_widths");
         const auto& values = required_metadata<ov::Tensor>(config, prefix + "sign_values");
