@@ -180,6 +180,10 @@ public:
         build_inputs();
         const int il = m_cfg.n_layer;  // the first NextN block follows the trunk
         const std::string p = "blk." + std::to_string(il) + ".";
+        // mla_latent rotates trunk latents only. A NextN block trained with the rotation (its weights listed as
+        // Hadamard sites) would also need its own latent rotated, which this build does not do: refuse it.
+        OPENVINO_ASSERT(!m_emit.hadamard_mla_latent() || !m_emit.has_hadamard_weight_with_prefix(p),
+                        "[GGUF] glm5next: prism.hadamard.mla_latent with a rotated NextN block is not supported");
         m_emit.add_input("hidden_states", f32, ps({1, 1, D, m_cfg.n_embd}));
         m_emit.add_weight("token_embd.weight");
         auto embd = m_emit.add_op("GGML_OP_GET_ROWS", "embd", {"token_embd.weight", "inp_tokens"});
@@ -769,7 +773,9 @@ private:
         auto qr = blocks::rms_norm(m_emit, mm(p + "attn_q_a.weight", x, p + "q_a"), p + "attn_q_a_norm.weight", p + "q_resid", m_cfg.rms_eps);
         auto q = transpose(reshape(val(mm(p + "attn_q_b.weight", qr, p + "q")), {-1, H, Dh}), {1, 0, 2});  // [H, T, Dh]
         auto lat = blocks::rms_norm(m_emit, mm(p + "attn_kv_a_mqa.weight", x, p + "kv_a"), p + "attn_kv_a_norm.weight", p + "kv_cmpr", m_cfg.rms_eps);
-        if (m_emit.hadamard_mla_latent())
+        // Trunk layers only: the NextN draft block (il >= n_layer) is not trained with the rotation (its weights
+        // come in the original basis and are not Hadamard sites), so its latent must stay unrotated.
+        if (m_emit.hadamard_mla_latent() && il < m_cfg.n_layer)
             lat = rotate_latent(lat, L, p + "kv_cmpr_rot");
         const bool public_dsa = env_flag("GLM5NEXT_PUBLIC_DSA");
         const auto C = public_dsa ? cache_rows_bhsd(il, "k", to_bt(val(lat), {1, L}, true), L)
