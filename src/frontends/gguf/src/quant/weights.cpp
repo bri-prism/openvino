@@ -755,6 +755,62 @@ std::shared_ptr<ov::Node> make_weight_node(const WeightTensors& tensors,
         const char* v = std::getenv("OV_GGUF_HEAD_INT8");
         return v != nullptr && v[0] == '1';
     }();
+    // OV_GGUF_HEAD_TERNARY=1 (experiment, speed only; a ternary head needs training, this is post-hoc rounding): the output
+    // head as u2 codes {0, 1, 2} = {-1, 0, +1} (zero point 1, four codes per byte, least significant first) with an f16
+    // scale per 128 weights: threshold 0.7 * mean|w|, scale = mean of the |w| above it. The same form PQ2_0 weights take.
+    static const bool head_ternary = [] {
+        const char* v = std::getenv("OV_GGUF_HEAD_TERNARY");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (format.is_plain() && head_ternary && name.rfind("output.weight", 0) == 0 &&
+        (tensors.weight.get_element_type() == ov::element::bf16 || tensors.weight.get_element_type() == ov::element::f16) &&
+        tensors.weight.get_shape().size() == 2 && tensors.weight.get_shape()[1] % 128 == 0) {
+        const ov::Tensor& wt = tensors.weight;
+        const size_t rows = wt.get_shape()[0], cols = wt.get_shape()[1], groups = cols / 128;
+        WeightTensors t3;
+        t3.weight = make_weight_tensor(ov::element::u2, {rows, cols});
+        t3.scales = make_weight_tensor(ov::element::f16, {rows, groups});
+        t3.zero_point = ov::Tensor(ov::element::f16, {rows, groups});
+        const bool is_bf16 = wt.get_element_type() == ov::element::bf16;
+        const auto* wb = static_cast<const ov::bfloat16*>(wt.data());
+        const auto* wh = static_cast<const ov::float16*>(wt.data());
+        auto* qd = static_cast<uint8_t*>(t3.weight.data());
+        auto* sd = t3.scales.data<ov::float16>();
+        auto* zd = t3.zero_point.data<ov::float16>();
+        ov::parallel_for(rows, [&](size_t r) {
+            auto at = [&](size_t c) {
+                return is_bf16 ? static_cast<float>(wb[r * cols + c]) : static_cast<float>(wh[r * cols + c]);
+            };
+            for (size_t g = 0; g < groups; ++g) {
+                const size_t c0 = g * 128;
+                float mean = 0.f;
+                for (size_t c = c0; c < c0 + 128; ++c)
+                    mean += std::fabs(at(c));
+                const float thr = 0.7f * mean / 128.f;
+                float sum = 0.f;
+                size_t n = 0;
+                for (size_t c = c0; c < c0 + 128; ++c)
+                    if (std::fabs(at(c)) > thr) {
+                        sum += std::fabs(at(c));
+                        ++n;
+                    }
+                for (size_t c = c0; c < c0 + 128; c += 4) {
+                    uint8_t byte = 0;
+                    for (size_t i = 0; i < 4; ++i) {
+                        const float v = at(c + i);
+                        const uint8_t code = std::fabs(v) > thr ? (v > 0.f ? 2 : 0) : 1;
+                        byte = static_cast<uint8_t>(byte | (code << (2 * i)));
+                    }
+                    qd[(r * cols + c) / 4] = byte;
+                }
+                sd[r * groups + g] = ov::float16(n ? sum / static_cast<float>(n) : 1.f);
+                zd[r * groups + g] = ov::float16(1.f);
+            }
+        });
+        node = make_compressed(t3, ov::element::u2, false);
+        node->set_friendly_name(name);
+        return node;
+    }
     // OV_GGUF_HEAD_INT4=1 (experiment, speed only): the output head as symmetric INT4 (codes -7..7, two per byte, low
     // nibble first) with an f16 scale = max|w| / 7 per group of OV_GGUF_HEAD_INT4_GROUP weights along the row (32, 64, 128,
     // ...; default or 0: one scale per row).
