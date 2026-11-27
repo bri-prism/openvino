@@ -4,6 +4,16 @@
 
 #include "intel_gpu/plugin/transformations_pipeline.hpp"
 
+#include "openvino/core/graph_util.hpp"
+#include "openvino/core/parallel.hpp"
+#include "openvino/core/rt_info.hpp"
+#include "openvino/op/gather.hpp"
+#include "openvino/op/reduce_sum.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/scatter_elements_update.hpp"
+#include "openvino/op/topk.hpp"
+#include "openvino/op/unsqueeze.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -776,6 +786,8 @@ public:
         return changed;
     }
 };
+
+#include "two_stage_head_gpu.inc"
 }  // namespace
 
 namespace ov::intel_gpu {
@@ -1296,6 +1308,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     if (gathermatmul_u1_requested()) {
         supported_woq_types.push_back(ov::element::u1);  // binary MoE experts (GatherMatmul u1 kernel)
     }
+    apply_two_stage_head_gpu(func);  // experiment, OV_GPU_HEAD_TWO_STAGE=k
     bool enableInt8;
     bool unroll_loop = config.get_enable_loop_unrolling();
     auto is_model_quantized = ov::pass::low_precision::LowPrecision::isFunctionQuantized(func);
