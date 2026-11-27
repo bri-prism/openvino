@@ -39,7 +39,10 @@
 #include "openvino/op/less_eq.hpp"
 #include "openvino/op/logical_and.hpp"
 #include "openvino/op/logical_or.hpp"
+#include "helper_ops/gguf_constant.hpp"
 #include "openvino/op/convert_like.hpp"
+#include "openvino/op/variadic_split.hpp"
+#include "openvino/op/split.hpp"
 #include "openvino/op/hyper_connection_post.hpp"
 #include "openvino/op/hyper_connection_pre.hpp"
 #include "openvino/op/matmul.hpp"
@@ -348,6 +351,87 @@ private:
         return m_emit.add_op("GGML_OP_MUL_MAT", name, {w, x});
     }
 
+    // Several small projections of the same input. With OV_GGUF_FUSE_SMALL_PROJ=1, and when every weight is a plain
+    // float constant of one element type (no Hadamard site, no compressed format) with the same K, they become ONE
+    // MatMul over the row-concatenated weights + one VariadicSplit on the last axis: at decode (all outer dims 1)
+    // the split can be a buffer view, so the group costs one launch instead of one per projection. Each output is
+    // registered under its name either way, so callers read it with val(name).
+    void mm_group(const std::vector<std::string>& ws, const std::string& x, const std::vector<std::string>& names) {
+        OPENVINO_ASSERT(ws.size() == names.size(), "[GGUF] glm5next mm_group: weights/names size mismatch");
+        auto plain = [&](const std::string& w) -> Out {
+            m_emit.add_weight(w);
+            Out v = m_emit.value(w);
+            auto node = v.get_node_shared_ptr();
+            if (ov::is_type<ov::op::v0::Convert>(node))
+                v = node->input_value(0);
+            // weights are lazy GGUFConstant nodes until materialization; only plain float storage is fused
+            if (auto gc = ov::as_type_ptr<GGUFConstant>(v.get_node_shared_ptr())) {
+                const auto t = gc->qtype();
+                return (t == GGUF_TYPE_F32 || t == GGUF_TYPE_F16 || t == GGUF_TYPE_BF16) ? v : Out{};
+            }
+            if (!ov::is_type<ov::op::v0::Constant>(v.get_node_shared_ptr()) || !v.get_element_type().is_real())
+                return {};
+            return v;
+        };
+        bool fuse = env_flag("OV_GGUF_FUSE_SMALL_PROJ");
+        std::vector<Out> wv;
+        for (size_t i = 0; fuse && i < ws.size(); ++i) {
+            if (m_emit.is_hadamard_weight(ws[i])) {
+                fuse = false;
+                break;
+            }
+            auto v = plain(ws[i]);
+            const auto& ps = v.get_node() ? v.get_partial_shape() : ov::PartialShape::dynamic();
+            if (!v.get_node() || ps.rank().get_length() != 2 || ps[0].is_dynamic() || ps[1].is_dynamic() ||
+                (!wv.empty() && (v.get_element_type() != wv[0].get_element_type() ||
+                                 ps[1] != wv[0].get_partial_shape()[1]))) {
+                fuse = false;
+                break;
+            }
+            wv.push_back(v);
+        }
+        if (!fuse) {
+            for (size_t i = 0; i < ws.size(); ++i)
+                mm(ws[i], x, names[i]);
+            return;
+        }
+        // Fuse only the members whose output width equals the group's widest (G >= 2 of them): reshape the joint
+        // output to [..., T, G, W] and split on the G axis, which the GPU plugin can keep as buffer views (a
+        // last-axis split would need padded views most consumers can't read). Narrower members stay separate.
+        int64_t W = 0;
+        for (const auto& v : wv)
+            W = std::max<int64_t>(W, v.get_partial_shape()[0].get_length());
+        std::vector<size_t> grp, rest;
+        for (size_t i = 0; i < wv.size(); ++i)
+            (wv[i].get_partial_shape()[0].get_length() == W ? grp : rest).push_back(i);
+        if (grp.size() < 2) {
+            for (size_t i = 0; i < ws.size(); ++i)
+                mm(ws[i], x, names[i]);
+            return;
+        }
+        for (size_t i : rest)
+            mm(ws[i], x, names[i]);
+        ov::OutputVector parts;
+        for (size_t i : grp)
+            parts.push_back(wv[i]);
+        const int64_t G = static_cast<int64_t>(grp.size());
+        Out cat = to_f32(std::make_shared<ov::op::v0::Concat>(parts, 0));       // [G * W, K]
+        Out y = std::make_shared<ov::op::v0::MatMul>(val(x), cat, false, true);  // [..., G * W]
+        // [..., G * W] -> [..., G, W]: keep the leading dims, split the last
+        auto shp = std::make_shared<ov::op::v3::ShapeOf>(y, ov::element::i64);
+        auto lead = std::make_shared<ov::op::v8::Slice>(shp,
+                                                        ov::op::v0::Constant::create(ov::element::i64, {1}, {0}),
+                                                        ov::op::v0::Constant::create(ov::element::i64, {1}, {-1}),
+                                                        ov::op::v0::Constant::create(ov::element::i64, {1}, {1}));
+        auto gw = std::make_shared<ov::op::v0::Concat>(
+            ov::OutputVector{lead, ov::op::v0::Constant::create(ov::element::i64, {2}, std::vector<int64_t>{G, W})}, 0);
+        auto y3 = std::make_shared<ov::op::v1::Reshape>(y, gw, false);
+        auto split = std::make_shared<ov::op::v1::Split>(y3, ov::op::v0::Constant::create(ov::element::i64, {}, {-2}), G);
+        for (size_t j = 0; j < grp.size(); ++j)
+            reg(names[grp[j]], std::make_shared<ov::op::v0::Squeeze>(split->output(j),
+                                                                      ov::op::v0::Constant::create(ov::element::i64, {1}, {-2})));
+    }
+
     void build_inputs() {
         m_emit.add_input("inp_tokens", i32, ps({1, 1, 1, D}));
         m_emit.add_input("inp_pos", i32, ps({1, 1, 1, D}));
@@ -460,8 +544,12 @@ private:
         const auto k = conv("k");
         const auto v = conv("v");
 
+        // f_a, g_a and beta read the same x: one launch with OV_GGUF_FUSE_SMALL_PROJ
+        mm_group({p + "ssm_f_a.weight", p + "ssm_g_a.weight", p + "ssm_beta.weight"},
+                 x,
+                 {p + "kda_f_a", p + "kda_g_a", p + "kda_beta_lin"});
         // decay gate: g = lb * sigmoid(-(f_b f_a x + dt_bias) * A), per key dimension; ssm_a holds -exp(A_log)
-        auto f = val(mm(p + "ssm_f_b.weight", mm(p + "ssm_f_a.weight", x, p + "kda_f_a"), p + "kda_f_b"));
+        auto f = val(mm(p + "ssm_f_b.weight", p + "kda_f_a", p + "kda_f_b"));
         Out g1 = std::make_shared<ov::op::v1::Add>(f, reshape(weight(p + "ssm_dt.bias"), {d_inner}));
         g1 = std::make_shared<ov::op::v1::Multiply>(reshape(g1, {1, -1, H, Dh}), reshape(weight(p + "ssm_a"), {1, 1, H, 1}));
         Out g;
@@ -474,7 +562,7 @@ private:
         }
         const auto gate = reg(p + "kda_gate", g);
 
-        auto beta = mm(p + "ssm_beta.weight", x, p + "kda_beta_lin");
+        std::string beta = p + "kda_beta_lin";
         beta = m_emit.add_op("GGML_UNARY_OP_SIGMOID", p + "kda_beta_sig", {beta});
         beta = m_emit.add_op("GGML_OP_RESHAPE",
                              p + "kda_beta",
@@ -499,7 +587,7 @@ private:
 
         // RMSNorm(o) * sigmoid(g_b g_a x), per head
         auto normed = blocks::rms_norm(m_emit, attn, p + "ssm_norm.weight", p + "kda_normed", m_cfg.rms_eps);
-        auto g2 = val(mm(p + "ssm_g_b.weight", mm(p + "ssm_g_a.weight", x, p + "kda_g_a"), p + "kda_g_b"));
+        auto g2 = val(mm(p + "ssm_g_b.weight", p + "kda_g_a", p + "kda_g_b"));
         // The gate takes the scan output's live shape: [1, T, H, Dh] stateful, [T, 1, H, Dh] after
         // SDPAToPagedAttention (PagedGatedDeltaNet). Pinning [1, -1, H, Dh] broadcasts to [T, T, H, Dh] when paged.
         const auto o = val(normed);
@@ -582,14 +670,17 @@ private:
 
         auto iq = to_bt(val(mm(p + "indexer.attn_q_b.weight", qr, p + "indexer_q")), {Hi, Di});  // [B, T, Hi, Di]
         auto q_idx = transpose(iq, {0, 2, 1, 3});  // [B, Hi, T, Di]
-        auto ik = m_emit.add_op("GGML_OP_NORM", p + "indexer_k_ln", {mm(p + "indexer.attn_k.weight", x, p + "indexer_k_lin")}, 0,
+        mm_group({p + "indexer.attn_k.weight", p + "indexer_compressor_gate.weight", p + "indexer.proj.weight"},
+                 x,
+                 {p + "indexer_k_lin", p + "indexer_gate", p + "indexer_w"});
+        auto ik = m_emit.add_op("GGML_OP_NORM", p + "indexer_k_ln", {p + "indexer_k_lin"}, 0,
                                 {{"eps", m_ln_eps}});
         Out ikn = std::make_shared<ov::op::v1::Add>(
             std::make_shared<ov::op::v1::Multiply>(val(ik), reshape(weight(p + "indexer.k_norm.weight"), {Di})),
             reshape(weight(p + "indexer.k_norm.bias"), {Di}));
-        auto ig = val(mm(p + "indexer_compressor_gate.weight", x, p + "indexer_gate"));
+        auto ig = val(p + "indexer_gate");
         auto raw = to_bt(std::make_shared<ov::op::v0::Concat>(ov::OutputVector{ikn, ig}, -1), {2 * Di});  // [B, T, 2Di]
-        auto wts = to_bt(std::make_shared<ov::op::v1::Multiply>(val(mm(p + "indexer.proj.weight", x, p + "indexer_w")),
+        auto wts = to_bt(std::make_shared<ov::op::v1::Multiply>(val(p + "indexer_w"),
                                                                 cf32(1.0f / std::sqrt(static_cast<float>(Di * Hi)))),
                          {Hi});  // [B, T, Hi]
         // key_length: tokens in the cache after this call = max position + 1
@@ -672,15 +763,18 @@ private:
         const int64_t R = m_kpool, Di = m_idx_d, Hi = m_idx_h;
 
         auto iq = reshape(val(mm(p + "indexer.attn_q_b.weight", qr, p + "indexer_q")), {-1, Hi, Di});  // [T, Hi, Di]
+        mm_group({p + "indexer.attn_k.weight", p + "indexer_compressor_gate.weight", p + "indexer.proj.weight"},
+                 x,
+                 {p + "indexer_k_lin", p + "indexer_gate", p + "indexer_w"});
         auto ik = m_emit.add_op("GGML_OP_NORM",
                                 p + "indexer_k_ln",
-                                {mm(p + "indexer.attn_k.weight", x, p + "indexer_k_lin")},
+                                {p + "indexer_k_lin"},
                                 0,
                                 {{"eps", m_ln_eps}});
         Out ikn = std::make_shared<ov::op::v1::Add>(
             std::make_shared<ov::op::v1::Multiply>(val(ik), reshape(weight(p + "indexer.k_norm.weight"), {Di})),
             reshape(weight(p + "indexer.k_norm.bias"), {Di}));
-        auto ig = val(mm(p + "indexer_compressor_gate.weight", x, p + "indexer_gate"));
+        auto ig = val(p + "indexer_gate");
         const auto kg = reg(p + "indexer_kg", std::make_shared<ov::op::v0::Concat>(ov::OutputVector{ikn, ig}, -1));
         const auto C = cache_rows(il, "idx", kg, 2 * Di);  // [Tc, 2*Di]
 
@@ -702,7 +796,7 @@ private:
 
         // score[t, j] = sum_h wts[t, h] * relu(iq[t, h] . pooled[j])
         auto wts = std::make_shared<ov::op::v1::Multiply>(
-            reshape(val(mm(p + "indexer.proj.weight", x, p + "indexer_w")), {-1, Hi, 1}),
+            reshape(val(p + "indexer_w"), {-1, Hi, 1}),
             cf32(1.0f / std::sqrt(static_cast<float>(Di * Hi))));
         auto mm_kq = std::make_shared<ov::op::v0::MatMul>(iq, pooled, false, true);
         auto kq = std::make_shared<ov::op::v0::Relu>(mm_kq);  // [T, Hi, P]
