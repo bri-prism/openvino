@@ -125,6 +125,10 @@ std::string GraphEmitter::add_op(const std::string& op_type,
             attrs["rot_kind"] = std::string(rk);
         }
     }
+    // OV_GGUF_HADAMARD_FORM=kron|fwht|matrix: lowering of every Hadamard site (metadata-driven or experiment) that
+    // did not pick one: kron = H_a (x) H_b as two small MatMuls, fwht = log2(block) eltwise stages, matrix = dense.
+    if (const char* hf = std::getenv("OV_GGUF_HADAMARD_FORM"); hf && attrs.count("hadamard_block") && !attrs.count("rot_kind"))
+        attrs["rot_kind"] = "hadamard_" + std::string(hf);
     if (const char* er = std::getenv("OV_GGUF_EXPERT_ROT"); er && op_type == "GGML_OP_MUL_MAT_ID")
         attrs["expert_rot"] = std::string(er);
     GgufOp op;
