@@ -100,6 +100,7 @@ public:
     Glm5NextBuilder(const BuildContext& context, const DecoderParameters& parameters)
         : m_meta(context.metadata),
           m_arch(context.arch),
+          m_options(context.options),
           m_cfg(parameters, context.weights->weights),
           m_emit(context.weights->weights, context.arch, context.weights->translators) {
         m_cfg.configure_graph(m_emit, context.metadata);
@@ -121,7 +122,7 @@ public:
     }
 
     std::shared_ptr<GgufGraph> build() override {
-        if (env_flag("GLM5NEXT_MTP"))
+        if (option_str("gguf_model_part") == "mtp" || env_flag("GLM5NEXT_MTP"))
             return build_mtp();
         build_inputs();
         m_emit.add_weight("token_embd.weight");
@@ -155,7 +156,7 @@ public:
         auto graph = m_emit.graph();
         graph->model_output_names.insert(graph->model_output_names.begin(), logits);
         // GLM5NEXT_HIDDEN_OUT=1: also expose the post-norm hidden state, the MTP block's h input
-        if (env_flag("GLM5NEXT_HIDDEN_OUT"))
+        if (option_bool("gguf_hidden_states_output") || env_flag("GLM5NEXT_HIDDEN_OUT"))
             graph->model_output_names.push_back(cur);
         return graph;
     }
@@ -193,13 +194,31 @@ public:
         // it. GLM5NEXT_MTP_HEAD=1 keeps the draft's own head (logits first) for checks against llama.cpp.
         auto hnext = blocks::rms_norm(m_emit, out, head_norm, "last_hidden_state", m_cfg.rms_eps);
         auto graph = m_emit.graph();
-        if (env_flag("GLM5NEXT_MTP_HEAD")) {
+        if (option_bool("gguf_mtp_lm_head") || env_flag("GLM5NEXT_MTP_HEAD")) {
             m_emit.add_weight("output.weight");
             const auto logits = m_emit.add_op("GGML_OP_MUL_MAT", "result_output", {"output.weight", hnext});
             graph->model_output_names.insert(graph->model_output_names.begin(), logits);
         }
         graph->model_output_names.push_back(hnext);
         return graph;
+    }
+
+    // Load-time options (FrontEnd::load(path, ov::AnyMap)): gguf_model_part = "mtp" builds the NextN draft model,
+    // gguf_hidden_states_output adds the target's post-norm hidden state output, gguf_mtp_lm_head keeps the draft's
+    // own head. Per load, so one process can build the target and its draft from the same file; the GLM5NEXT_*
+    // env flags remain a process-wide fallback.
+    std::string option_str(const std::string& key) const {
+        const auto it = m_options.find(key);
+        return it == m_options.end() ? std::string{} : it->second.as<std::string>();
+    }
+    bool option_bool(const std::string& key) const {
+        const auto it = m_options.find(key);
+        if (it == m_options.end())
+            return false;
+        if (it->second.is<bool>())
+            return it->second.as<bool>();
+        const auto v = it->second.as<std::string>();
+        return v == "1" || v == "true" || v == "YES" || v == "yes";
     }
 
     static bool env_flag(const char* name) {
@@ -660,6 +679,7 @@ private:
 
     GgufMetadata m_meta;
     std::string m_arch;
+    ov::AnyMap m_options;
     DecoderConfig m_cfg;
     GraphEmitter m_emit;
 
