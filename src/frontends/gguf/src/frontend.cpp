@@ -212,6 +212,7 @@ void apply_demo_profile() {
         {"OV_GGUF_HC_PRE_FUSED", "1"},
         {"OV_GGUF_HC_POST_FUSED", "1"},
         {"OV_GPU_GATHERMATMUL_SHARED_Q", "1"},
+        {"OV_GGUF_FUSE_SMALL_PROJ", "1"},
     };
     for (const auto& kv : defaults) {
         if (std::getenv(kv[0]) != nullptr)
