@@ -25,6 +25,7 @@ set(DEV_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/gguf_block_dequant.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/hyper_connection_mix.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/hyper_connection_post.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/openvino/op/hyper_connection_pre.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/group_query_attention.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/moe.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/ngram_hash_function.hpp
