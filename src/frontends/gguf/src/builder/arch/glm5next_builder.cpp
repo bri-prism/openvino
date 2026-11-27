@@ -153,6 +153,11 @@ public:
         cur = blocks::rms_norm(m_emit, cur, "output_norm.weight", "result_norm", m_cfg.rms_eps);
         m_emit.add_weight("output.weight");
         const auto logits = m_emit.add_op("GGML_OP_MUL_MAT", "result_output", {"output.weight", cur});
+        // every prism.hadamard weight of the trunk must have been rotated (a silent miss would skew logits); the
+        // NextN blocks (blk.n_layer ..) belong to the draft build
+        m_emit.validate_hadamard([this](const std::string& name) {
+            return !in_nextn_block(name);
+        });
 
         auto graph = m_emit.graph();
         graph->model_output_names.insert(graph->model_output_names.begin(), logits);
@@ -298,6 +303,13 @@ private:
         y = std::make_shared<ov::op::v1::Reshape>(y, shape, false);
         y = std::make_shared<ov::op::v1::Multiply>(y, sg);
         return reg(name, y);
+    }
+
+    bool in_nextn_block(const std::string& name) const {
+        if (name.compare(0, 4, "blk.") != 0)
+            return false;
+        const auto dot = name.find('.', 4);
+        return dot != std::string::npos && std::stoi(name.substr(4, dot - 4)) >= m_cfg.n_layer;
     }
 
     std::string reg(const std::string& name, const Out& v) {
