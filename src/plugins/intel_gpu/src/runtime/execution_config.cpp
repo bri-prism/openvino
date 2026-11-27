@@ -37,6 +37,7 @@
 #include "ov_ops/rms.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/hyper_connection_mix.hpp"
+#include "openvino/op/hyper_connection_pre.hpp"
 #include "openvino/op/hyper_connection_post.hpp"
 #include "transformations/utils/utils.hpp"
 
@@ -95,7 +96,8 @@ bool requires_new_shape_infer(const std::shared_ptr<ov::Node>& op) {
 
     // Three outputs: the legacy static-shape multi-output path looks consumers of outputs 1/2 up as
     // separate "<name>.outN" primitives, which this op does not create.
-    if (ov::is_type<ov::op::internal::HyperConnectionMix>(op) || ov::is_type<ov::op::internal::HyperConnectionPost>(op)) {
+    if (ov::is_type<ov::op::internal::HyperConnectionMix>(op) || ov::is_type<ov::op::internal::HyperConnectionPost>(op) ||
+        ov::is_type<ov::op::internal::HyperConnectionPre>(op)) {
         return true;
     }
 
