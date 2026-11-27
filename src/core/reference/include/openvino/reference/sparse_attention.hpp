@@ -11,6 +11,8 @@
 #include <numeric>
 #include <vector>
 
+#include "openvino/core/except.hpp"
+
 namespace ov::reference {
 
 /// Reference for v17::SparseAttentionIndexer with one selection head.
@@ -72,7 +74,9 @@ void sparse_attention_indexer(const T* q,
 /// block_indices [N, Hs, Lq, KB], block_count [N, Hs, Lq]; key_length[N or 1] (nullptr: S);
 /// scale (nullptr: 1/sqrt(E)); sinks [H] or nullptr. Query l of sequence n is at p = K - L + l and uses
 /// selection row l / query_block_size of selection head h * Hs / H; it attends the tokens of its selected
-/// blocks that are <= p and < K and, when causal, its incomplete block [((p + 1) / R) * R, p].
+/// blocks that are <= p and < K and, when causal, its incomplete block [((p + 1) / R) * R, p]. Positions are
+/// logical; batches are right-aligned (left padding), so logical position c of sequence n is physical key row
+/// pad + c with pad = S - K (the opset-17 "Batches with padding" rule).
 template <typename T>
 void sparse_attention(const T* q,
                       const T* k,
@@ -104,6 +108,8 @@ void sparse_attention(const T* q,
     std::vector<char> used(S);
     for (size_t n = 0; n < N; n++) {
         const int64_t K = key_length ? key_length[key_length_size == 1 ? 0 : n] : static_cast<int64_t>(S);
+        OPENVINO_ASSERT(K >= 0 && K <= static_cast<int64_t>(S), "SparseAttention: key_length must be in [0, S]");
+        const size_t pad = S - static_cast<size_t>(K);
         for (size_t h = 0; h < H; h++) {
             const size_t hkv = h / (H / Hkv);
             const size_t hs = h * Hs / H;
@@ -133,7 +139,7 @@ void sparse_attention(const T* q,
                 float mx = sinks ? static_cast<float>(sinks[h]) : -std::numeric_limits<float>::infinity();
                 logits.resize(cells.size());
                 for (size_t i = 0; i < cells.size(); i++) {
-                    const T* kv = k + ((n * Hkv + hkv) * S + cells[i]) * E;
+                    const T* kv = k + ((n * Hkv + hkv) * S + pad + cells[i]) * E;
                     float dot = 0.0f;
                     for (size_t d = 0; d < E; d++)
                         dot += static_cast<float>(qv[d]) * static_cast<float>(kv[d]);
@@ -148,7 +154,7 @@ void sparse_attention(const T* q,
                 for (size_t d = 0; d < Ev; d++) {
                     float acc = 0.0f;
                     for (size_t i = 0; i < cells.size(); i++)
-                        acc += logits[i] * static_cast<float>(v[((n * Hkv + hkv) * S + cells[i]) * Ev + d]);
+                        acc += logits[i] * static_cast<float>(v[((n * Hkv + hkv) * S + pad + cells[i]) * Ev + d]);
                     o[d] = static_cast<T>(den > 0.0f ? acc / den : 0.0f);
                 }
             }
