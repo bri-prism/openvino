@@ -39,6 +39,7 @@
 #include "openvino/op/less_eq.hpp"
 #include "openvino/op/logical_and.hpp"
 #include "openvino/op/logical_or.hpp"
+#include "openvino/op/convert_like.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/minimum.hpp"
@@ -270,6 +271,33 @@ private:
         m_is_mla.resize(m_cfg.n_layer);
         for (int il = 0; il < m_cfg.n_layer; ++il)
             m_is_mla[il] = static_cast<size_t>(il) < kv.size() ? kv[il] != 0 : true;
+    }
+
+    // x -> x D H D per Hadamard block on the last axis (L = latent width), with the GGUF's sign vector for width L.
+    // R is symmetric and self-inverse, so the cached latent c R pairs with the rotated k_b / v_b (R W) exactly:
+    // (q W_kb^T R)(c R)^T = q W_kb^T c^T and (attn c R)(R W_vb) = attn c W_vb.
+    std::string rotate_latent(const std::string& lat, int64_t L, const std::string& name) {
+        const int64_t b = m_emit.hadamard_block();
+        const auto signs = m_emit.hadamard_signs(L);
+        OPENVINO_ASSERT(b > 0 && L % b == 0 && signs && static_cast<int64_t>(signs.get_size()) == L,
+                        "[GGUF] glm5next mla_latent: need Hadamard signs for the latent width ", L);
+        std::vector<float> h(static_cast<size_t>(b * b));
+        const float s = 1.f / std::sqrt(static_cast<float>(b));
+        for (int64_t r = 0; r < b; ++r)
+            for (int64_t c = 0; c < b; ++c)
+                h[r * b + c] = (__builtin_popcountll(static_cast<uint64_t>(r & c)) & 1) ? -s : s;
+        auto x = val(lat);
+        auto sg = std::make_shared<ov::op::v1::ConvertLike>(std::make_shared<ov::op::v0::Constant>(signs), x);
+        auto shape = std::make_shared<ov::op::v3::ShapeOf>(x, ov::element::i64);
+        Out y = std::make_shared<ov::op::v1::Multiply>(x, sg);
+        y = std::make_shared<ov::op::v1::Reshape>(
+            y, ov::op::v0::Constant::create(ov::element::i64, {2}, std::vector<int64_t>{-1, b}), false);
+        auto hm = std::make_shared<ov::op::v1::ConvertLike>(
+            ov::op::v0::Constant::create(ov::element::f32, {static_cast<size_t>(b), static_cast<size_t>(b)}, h), x);
+        y = std::make_shared<ov::op::v0::MatMul>(y, hm, false, false);
+        y = std::make_shared<ov::op::v1::Reshape>(y, shape, false);
+        y = std::make_shared<ov::op::v1::Multiply>(y, sg);
+        return reg(name, y);
     }
 
     std::string reg(const std::string& name, const Out& v) {
@@ -546,6 +574,8 @@ private:
         auto qr = blocks::rms_norm(m_emit, mm(p + "attn_q_a.weight", x, p + "q_a"), p + "attn_q_a_norm.weight", p + "q_resid", m_cfg.rms_eps);
         auto q = transpose(reshape(val(mm(p + "attn_q_b.weight", qr, p + "q")), {-1, H, Dh}), {1, 0, 2});  // [H, T, Dh]
         auto lat = blocks::rms_norm(m_emit, mm(p + "attn_kv_a_mqa.weight", x, p + "kv_a"), p + "attn_kv_a_norm.weight", p + "kv_cmpr", m_cfg.rms_eps);
+        if (m_emit.hadamard_mla_latent())
+            lat = rotate_latent(lat, L, p + "kv_cmpr_rot");
         const bool public_dsa = env_flag("GLM5NEXT_PUBLIC_DSA");
         const auto C = public_dsa ? cache_rows_bhsd(il, "k", to_bt(val(lat), {1, L}, true), L)
                                   : cache_rows(il, "k", lat, L);  // [B,1,Tc,L] / [Tc, L]
