@@ -755,6 +755,47 @@ std::shared_ptr<ov::Node> make_weight_node(const WeightTensors& tensors,
         const char* v = std::getenv("OV_GGUF_HEAD_INT8");
         return v != nullptr && v[0] == '1';
     }();
+    // OV_GGUF_HEAD_INT4=1 (experiment, speed only): the output head as per-row symmetric INT4 (codes -7..7, two per byte,
+    // low nibble first), f16 [rows, 1] scale = max|w| / 7.
+    static const bool head_int4 = [] {
+        const char* v = std::getenv("OV_GGUF_HEAD_INT4");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (format.is_plain() && head_int4 && name.rfind("output.weight", 0) == 0 &&
+        (tensors.weight.get_element_type() == ov::element::bf16 || tensors.weight.get_element_type() == ov::element::f16) &&
+        tensors.weight.get_shape().size() == 2 && tensors.weight.get_shape()[1] % 2 == 0) {
+        const ov::Tensor& w4 = tensors.weight;
+        const size_t rows = w4.get_shape()[0], cols = w4.get_shape()[1];
+        ov::Tensor q = make_weight_tensor(ov::element::i4, {rows, cols});
+        ov::Tensor sc = make_weight_tensor(ov::element::f16, {rows, 1});
+        const bool is_bf16 = w4.get_element_type() == ov::element::bf16;
+        const auto* wb = static_cast<const ov::bfloat16*>(w4.data());
+        const auto* wh = static_cast<const ov::float16*>(w4.data());
+        auto* qd = static_cast<uint8_t*>(q.data());
+        auto* sd = sc.data<ov::float16>();
+        ov::parallel_for(rows, [&](size_t r) {
+            auto at = [&](size_t c) {
+                return is_bf16 ? static_cast<float>(wb[r * cols + c]) : static_cast<float>(wh[r * cols + c]);
+            };
+            float mx = 0.f;
+            for (size_t c = 0; c < cols; ++c)
+                mx = std::max(mx, std::fabs(at(c)));
+            const ov::float16 s16 = ov::float16(mx > 0.f ? mx / 7.f : 1.f);
+            const float inv = 1.f / static_cast<float>(s16);
+            auto code = [&](size_t c) {
+                return static_cast<uint8_t>(static_cast<int>(std::max(-7.f, std::min(7.f, std::nearbyint(at(c) * inv)))) & 0xF);
+            };
+            for (size_t c = 0; c < cols; c += 2)
+                qd[(r * cols + c) / 2] = static_cast<uint8_t>(code(c) | (code(c + 1) << 4));
+            sd[r] = s16;
+        });
+        auto qn = make_shared_constant(ov::element::i4, {rows, cols}, q);
+        auto sn = make_shared_constant(ov::element::f16, {rows, 1}, sc);
+        auto dq = ov::decomposition::low_precision_dequantize(qn->output(0), sn->output(0));
+        node = std::make_shared<ov::op::v0::Convert>(dq, ov::element::f32);
+        node->set_friendly_name(name);
+        return node;
+    }
     const ov::Tensor& pw = tensors.weight;
     if (format.is_plain() && (holds_int8 || (head_int8 && name.rfind("output.weight", 0) == 0)) && (pw.get_element_type() == ov::element::bf16 || pw.get_element_type() == ov::element::f16) &&
         pw.get_shape().size() == 2 && pw.get_size() >= (size_t{1} << 20) && name.find("token_embd") == std::string::npos) {
