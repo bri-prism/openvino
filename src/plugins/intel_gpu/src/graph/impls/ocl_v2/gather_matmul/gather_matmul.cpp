@@ -858,7 +858,8 @@ private:
         const size_t n = static_cast<size_t>(rtp->n_tokens) * static_cast<size_t>(rtp->top_k);
         auto remap_mem = instance.get_intermediates_memories().at(23);
         static const bool no_group = std::getenv("OV_GPU_EXPERT_CACHE_NO_GROUP") != nullptr;
-        const bool decode = !no_group && rtp->n_tokens == 1 && n <= cache.slots();
+        // Short launches (decode, and MTP verification of 1 + K tokens) take the group path; long prefill runs per member.
+        const bool decode = !no_group && rtp->n_tokens <= 8 && n <= cache.slots();
 
         auto launch = [&](std::vector<event::ptr> deps) {
             if (has_stage(t1_quant)) {
