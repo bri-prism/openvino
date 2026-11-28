@@ -271,7 +271,9 @@ public:
                 b = init.size();
             list.push_back(static_cast<int32_t>(std::stol(init.substr(a, b - a))));
         }
-        OPENVINO_ASSERT(list.empty() || list.size() == slots, "[GPU] expert cache: init list has ", list.size(), " entries for ", slots, " slots");
+        OPENVINO_ASSERT(list.empty() || list.size() >= slots, "[GPU] expert cache: init list has ", list.size(), " entries for ", slots, " slots");
+        if (list.size() > slots)
+            m_fill.assign(list.begin() + static_cast<std::ptrdiff_t>(slots), list.end());  // order for a grown pool
         for (size_t s = 0; s < slots; ++s) {
             const int32_t e = list.empty() ? static_cast<int32_t>(s) : list[s];
             OPENVINO_ASSERT(e >= 0 && e < total && m_slot_of[static_cast<size_t>(e)] < 0, "[GPU] expert cache: bad init expert ", e);
@@ -319,8 +321,31 @@ public:
             m_last_use[s] = 1;
         m_expert_in.resize(slots, -1);
         m_last_use.resize(slots, 0);
+        const size_t old_slots = m_slots;
         m_slots = slots;
         m_pool = std::move(pool);
+        // Fill the new slots with the next experts of the init order (hot first), so the first prompt does not start cold.
+        std::vector<std::pair<int32_t, int32_t>> todo;
+        size_t next = old_slots;
+        for (int32_t e : m_fill) {
+            if (next >= slots)
+                break;
+            if (e >= 0 && e < m_total && m_slot_of[static_cast<size_t>(e)] < 0)
+                todo.emplace_back(e, static_cast<int32_t>(next++));
+        }
+        for (size_t b = 0; b < todo.size(); b += kBatch) {
+            std::vector<ExpertReader::Req> reqs;
+            for (size_t i = b; i < std::min(todo.size(), b + kBatch); ++i)
+                reqs.push_back(request(todo[i].first));
+            ExpertReader::get().read(reqs);
+            for (size_t i = 0; i < reqs.size(); ++i) {
+                const auto [e, sl] = todo[b + i];
+                commit(reqs[i].data, sl, stream, true);
+                m_slot_of[static_cast<size_t>(e)] = sl;
+                m_expert_in[static_cast<size_t>(sl)] = e;
+                m_last_use[static_cast<size_t>(sl)] = 1;
+            }
+        }
         if (m_trace)
             std::fprintf(stderr, "[expert-cache] %s+%llu: grown to %zu slots\n", m_path.c_str(), static_cast<unsigned long long>(m_offset), slots);
     }
@@ -472,6 +497,7 @@ private:
     size_t m_slots;
     std::vector<int32_t> m_slot_of, m_expert_in;
     std::vector<uint64_t> m_last_use;
+    std::vector<int32_t> m_fill;
     uint64_t m_tick = 0, m_misses = 0;
     bool m_trace = false, m_mutate = false;
     cldnn::memory::ptr m_pool;

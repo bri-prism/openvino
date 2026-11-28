@@ -1279,12 +1279,14 @@ std::shared_ptr<ov::Node> make_weight_node(const GgufWeight& source) {
             auto raw = make_weight_tensor(ov::element::u8, pool_shape);
             // Slot s starts with expert init[s]: the layer's most used experts when OV_GGUF_EXPERT_CACHE_INIT lists
             // them, else experts 0..N-1.
-            const auto init = expert_cache_init(source.source_name, slots, raw_shape[0]);
+            // The spec carries the whole order: the first N are the compiled slots, the rest fill a larger runtime pool.
+            const auto init = expert_cache_init(source.source_name, raw_shape[0], raw_shape[0]);
             std::string init_list;
-            for (size_t s = 0; s < slots; ++s) {
-                std::memcpy(static_cast<uint8_t*>(raw.data()) + s * expert_bytes,
-                            static_cast<const uint8_t*>(source.data.data()) + static_cast<size_t>(init[s]) * expert_bytes,
-                            expert_bytes);
+            for (size_t s = 0; s < init.size(); ++s) {
+                if (s < slots)
+                    std::memcpy(static_cast<uint8_t*>(raw.data()) + s * expert_bytes,
+                                static_cast<const uint8_t*>(source.data.data()) + static_cast<size_t>(init[s]) * expert_bytes,
+                                expert_bytes);
                 init_list += (s ? "," : "") + std::to_string(init[s]);
             }
             evict_gguf_weight(source);
