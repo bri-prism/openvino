@@ -10,6 +10,7 @@
 #include "openvino/core/type/float8_e4m3.hpp"
 #include "intel_gpu/primitives/data.hpp"
 #include "intel_gpu/runtime/memory.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/op/constant.hpp"
 
@@ -181,7 +182,8 @@ static void CreateGatherMatmulCompressedOp(ProgramBuilder& p, const std::shared_
     // Binary experts, marked by ExpandGatherMatmulScalarZeroPoint: the u1 bits (MSB first) go as raw bytes.
     if (op->get_rt_info().count("gpu_gathermatmul_u1")) {
         const auto weights = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(1));
-        const auto zp = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(5));
+        // the scalar zero point may still sit behind the Convert that ConvertPrecision left on it
+        const auto zp = ov::util::get_constant_from_source(op->input_value(5));
         OPENVINO_ASSERT(weights && weights->get_element_type() == ov::element::u1 && zp, "GatherMatmul u1: unexpected inputs");
         const auto& w_shape = weights->get_shape();
         OPENVINO_ASSERT(w_shape.size() == 3 && w_shape[2] % 64 == 0, "GatherMatmul u1: unsupported weights shape ", w_shape);
