@@ -303,6 +303,9 @@ public:
         m_group = g;
         m_pool = std::move(pool);
         g->members.push_back(this);
+        if (m_trace)
+            std::fprintf(stderr, "[expert-cache] %s+%llu: pool allocation type %d, host ptr %p\n", m_path.c_str(),
+                         static_cast<unsigned long long>(m_offset), static_cast<int>(m_pool->get_allocation_type()), m_pool->buffer_ptr());
     }
     ExpertGroup& group() { return *m_group; }
     size_t slots() const { return m_slots; }
