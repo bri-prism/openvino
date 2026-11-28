@@ -308,6 +308,22 @@ public:
                          static_cast<unsigned long long>(m_offset), static_cast<int>(m_pool->get_allocation_type()), m_pool->buffer_ptr());
     }
     ExpertGroup& group() { return *m_group; }
+    const cldnn::memory::ptr& pool() const { return m_pool; }
+
+    // OV_GPU_EXPERT_CACHE_SLOTS=M > compiled slots: move to a runtime pool of M slots (allocated at the first launch,
+    // after the host model is gone, so the compile-time pool can stay tiny). Resident experts keep their slots; the new
+    // slots start empty and are filled by misses before any resident expert is evicted.
+    void grow(size_t slots, cldnn::memory::ptr pool, cldnn::stream& stream) {
+        pool->copy_from(stream, *m_pool, 0, 0, m_slots * static_cast<size_t>(m_bytes), true);
+        for (size_t s = 0; s < m_slots; ++s)
+            m_last_use[s] = 1;
+        m_expert_in.resize(slots, -1);
+        m_last_use.resize(slots, 0);
+        m_slots = slots;
+        m_pool = std::move(pool);
+        if (m_trace)
+            std::fprintf(stderr, "[expert-cache] %s+%llu: grown to %zu slots\n", m_path.c_str(), static_cast<unsigned long long>(m_offset), slots);
+    }
     size_t slots() const { return m_slots; }
     bool leads() const { return m_group->members.front() == this; }
     uint64_t seen = 0;
@@ -317,8 +333,10 @@ public:
     void lead_decode(const std::vector<int32_t>& ids, cldnn::stream& stream) {
         auto& g = *m_group;
         const auto members = g.members;
-        for (auto* m : members)
+        for (auto* m : members) {
+            OPENVINO_ASSERT(m->m_slots == m_slots, "[GPU] expert cache: group members disagree on slot count");
             ++m->m_tick;
+        }
         std::vector<char> in_pass(m_slots, 0);
         std::vector<int32_t> remap(ids.size(), -1);
         std::vector<std::pair<int32_t, int32_t>> misses;  // (expert, slot)
@@ -770,6 +788,17 @@ private:
     // Shared by clones of this impl (same weights pool, same residency).
     std::shared_ptr<ExpertCache> m_expert_cache;
 
+public:
+    [[nodiscard]] cldnn::kernel_arguments_data get_arguments(const cldnn::primitive_inst& instance) const override {
+        auto args = PrimitiveImplOCL::get_arguments(instance);
+        if (m_expert_cache && m_expert_cache->pool()) {
+            args.inputs.at(gather_matmul::BGMInputIdx::WEIGHT) = m_expert_cache->pool();
+        }
+        return args;
+    }
+
+private:
+
     // Expert cache: resolve this launch's experts on the host. Decode: the group leader plans and loads for all
     // members; the others reuse its remap with no queue wait. Otherwise one or more passes per member (a pass holds at
     // most `slots` distinct experts; positions outside it get slot -1 and keep the output of the pass that computes them).
@@ -782,6 +811,20 @@ private:
             const auto* ids_src = instance.dependencies().at(gather_matmul::BGMInputIdx::INDICES).first;
             m_expert_cache->join(ids_src->id() + "@" + std::to_string(reinterpret_cast<uintptr_t>(&instance.get_network())),
                                  instance.input_memory_ptr(gather_matmul::BGMInputIdx::WEIGHT));
+            static const size_t grow_to = [] {
+                const char* v = std::getenv("OV_GPU_EXPERT_CACHE_SLOTS");
+                return v ? static_cast<size_t>(std::strtoull(v, nullptr, 10)) : size_t{0};
+            }();
+            const size_t total = static_cast<size_t>(desc.cache_total);
+            const size_t target = std::min(grow_to, total);
+            if (target > slots) {
+                auto& eng = instance.get_network().get_engine();
+                const cldnn::layout pl(ov::PartialShape{static_cast<int64_t>(target * desc.cache_expert_bytes)}, cldnn::data_types::u8, cldnn::format::bfyx);
+                m_expert_cache->grow(target, eng.allocate_memory(pl, eng.get_preferred_memory_allocation_type(), false), stream);
+                for (auto& st : _stages) {
+                    st->kd.need_args_update = true;  // the weight argument is now the runtime pool
+                }
+            }
         }
         auto& cache = *m_expert_cache;
         auto& group = cache.group();
