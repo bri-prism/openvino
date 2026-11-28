@@ -537,6 +537,7 @@ struct GgufFile {
     std::shared_ptr<ov::MappedMemory> mapped;
     uint64_t alignment;
     uint64_t data_off;
+    std::filesystem::path path;  // the file the mapping came from (expert cache reads experts back from it)
 };
 
 GgufFile read_gguf_file(const std::filesystem::path& file) {
@@ -605,7 +606,7 @@ GgufFile read_gguf_file(const std::filesystem::path& file) {
     // Tensor data starts at the next `alignment`-aligned offset after the info section.
     uint64_t data_off = cur.offset() + ov::util::align_padding_size(alignment, cur.offset());
     OPENVINO_ASSERT(data_off <= fsize, "[load_gguf] tensor data section starts past EOF");
-    return {std::move(metadata), std::move(infos), std::move(mapped), alignment, data_off};
+    return {std::move(metadata), std::move(infos), std::move(mapped), alignment, data_off, file};
 }
 
 void detect_legacy_q2_layout(std::vector<GgufFile>& files) {
@@ -667,7 +668,7 @@ void detect_legacy_q2_layout(std::vector<GgufFile>& files) {
 }
 
 void load_gguf_tensors(GgufFile& file, GgufWeightTable& arrays) {
-    auto& [metadata, infos, mapped, alignment, data_off] = file;
+    auto& [metadata, infos, mapped, alignment, data_off, path] = file;
     const auto* base = reinterpret_cast<const uint8_t*>(mapped->data());
     const uint64_t fsize = mapped->size();
 
@@ -750,6 +751,7 @@ void load_gguf_tensors(GgufFile& file, GgufWeightTable& arrays) {
         source.qtype = static_cast<GgufTensorType>(ti.type);
         source.source_name = name;
         source.mapped = mapped;
+        source.path = ov::util::path_to_string(path);
         if (quant_layout(ti.type, ti.name)) {
             auto bytes = ov::Tensor(ov::element::u8,
                                     {static_cast<size_t>(tensor.bsize)},

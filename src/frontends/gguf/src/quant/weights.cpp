@@ -1180,6 +1180,19 @@ static bool raw_expert_blocks_enabled(GgufTensorType type) {
     return true;
 }
 
+// OV_GGUF_EXPERT_CACHE=N (with OV_GGUF_RAW_BLOCKS): routed-expert tensors (ffn_*_exps) keep N device slots instead of
+// all E experts. 0 / unset / N >= E: off. Needs the tensor's source file (mapped GGUF), since misses are read from it.
+static size_t expert_cache_slots(const GgufWeight& source, const ov::Shape& raw_shape) {
+    static const long long n = [] {
+        const char* v = std::getenv("OV_GGUF_EXPERT_CACHE");
+        return v ? std::atoll(v) : 0LL;
+    }();
+    if (n <= 0 || source.source_name.find("_exps.") == std::string::npos || !source.mapped || source.path.empty() ||
+        raw_shape.size() != 3 || static_cast<size_t>(n) >= raw_shape[0])
+        return 0;
+    return static_cast<size_t>(n);
+}
+
 ov::Shape mxfp4_packed_shape(const ov::Shape& shape) {
     OPENVINO_ASSERT(shape.size() > 2 && shape.back() % 32 == 0, "Invalid packed MXFP4 expert shape");
     return {1, shape[shape.size() - 3], shape[shape.size() - 2], shape.back() / 32, 17};
@@ -1217,6 +1230,22 @@ std::shared_ptr<ov::Node> make_weight_node(const GgufWeight& source) {
                 raw = ov::Tensor(raw, std::make_shared<ov::Tensor>(source.data));
                 blocks = std::make_shared<ov::op::v0::Constant>(raw);
             }
+        } else if (const size_t slots = expert_cache_slots(source, raw_shape)) {
+            // OV_GGUF_EXPERT_CACHE=N: only N expert slots exist on the device. The pool starts with experts 0..N-1;
+            // the GPU plugin reads any other expert from the file on demand (LRU per GatherMatmul), so the full
+            // [E, ...] tensor is never materialized and the mapped source pages stay evictable.
+            const size_t expert_bytes = ov::shape_size(raw_shape) / raw_shape[0];
+            ov::Shape pool_shape = raw_shape;
+            pool_shape[0] = slots;
+            auto raw = make_weight_tensor(ov::element::u8, pool_shape);
+            std::memcpy(raw.data(), source.data.data(), raw.get_byte_size());
+            evict_gguf_weight(source);
+            blocks = std::make_shared<ov::op::v0::Constant>(raw);
+            const auto* base = reinterpret_cast<const uint8_t*>(source.mapped->data());
+            const size_t offset = static_cast<size_t>(static_cast<const uint8_t*>(source.data.data()) - base);
+            blocks->get_rt_info()["gguf_expert_cache"] = source.path + "|" + std::to_string(offset) + "|" +
+                                                         std::to_string(expert_bytes) + "|" +
+                                                         std::to_string(raw_shape[0]);
         } else {
             auto raw = make_weight_tensor(ov::element::u8, raw_shape);
             std::memcpy(raw.data(), source.data.data(), raw.get_byte_size());
