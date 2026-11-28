@@ -260,12 +260,23 @@ struct ExpertGroup {
 
 class ExpertCache {
 public:
-    ExpertCache(std::string path, uint64_t offset, uint64_t expert_bytes, int64_t total, size_t slots)
+    ExpertCache(std::string path, uint64_t offset, uint64_t expert_bytes, int64_t total, size_t slots, const std::string& init)
         : m_path(std::move(path)), m_offset(offset), m_bytes(expert_bytes), m_total(total), m_slots(slots),
           m_slot_of(static_cast<size_t>(total), -1), m_expert_in(slots), m_last_use(slots, 0) {
-        for (size_t s = 0; s < slots; ++s) {  // the FE fills the pool with experts 0..slots-1
-            m_slot_of[s] = static_cast<int32_t>(s);
-            m_expert_in[s] = static_cast<int32_t>(s);
+        // The FE filled slot s with expert init[s] (or expert s when no list was given).
+        std::vector<int32_t> list;
+        for (size_t a = 0, b; a < init.size(); a = b + 1) {
+            b = init.find(',', a);
+            if (b == std::string::npos)
+                b = init.size();
+            list.push_back(static_cast<int32_t>(std::stol(init.substr(a, b - a))));
+        }
+        OPENVINO_ASSERT(list.empty() || list.size() == slots, "[GPU] expert cache: init list has ", list.size(), " entries for ", slots, " slots");
+        for (size_t s = 0; s < slots; ++s) {
+            const int32_t e = list.empty() ? static_cast<int32_t>(s) : list[s];
+            OPENVINO_ASSERT(e >= 0 && e < total && m_slot_of[static_cast<size_t>(e)] < 0, "[GPU] expert cache: bad init expert ", e);
+            m_slot_of[static_cast<size_t>(e)] = static_cast<int32_t>(s);
+            m_expert_in[s] = e;
         }
         m_trace = std::getenv("OV_GPU_EXPERT_CACHE_TRACE") != nullptr;
         m_mutate = std::getenv("OV_GPU_EXPERT_CACHE_MUTATE") != nullptr;
@@ -764,7 +775,7 @@ private:
         auto& stream = instance.get_network().get_stream();
         if (!m_expert_cache) {
             const size_t slots = instance.get_input_layout(gather_matmul::BGMInputIdx::WEIGHT).get_shape()[0];
-            m_expert_cache = std::make_shared<ExpertCache>(desc.cache_path, desc.cache_offset, desc.cache_expert_bytes, desc.cache_total, slots);
+            m_expert_cache = std::make_shared<ExpertCache>(desc.cache_path, desc.cache_offset, desc.cache_expert_bytes, desc.cache_total, slots, desc.cache_init);
             const auto* ids_src = instance.dependencies().at(gather_matmul::BGMInputIdx::INDICES).first;
             m_expert_cache->join(ids_src->id() + "@" + std::to_string(reinterpret_cast<uintptr_t>(&instance.get_network())),
                                  instance.input_memory_ptr(gather_matmul::BGMInputIdx::WEIGHT));

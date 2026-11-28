@@ -56,6 +56,7 @@ struct gather_matmul : public primitive_base<gather_matmul> {
     uint64_t cache_offset = 0;
     uint64_t cache_expert_bytes = 0;
     int64_t cache_total = 0;
+    std::string cache_init;  // comma-separated: the expert initially in each slot (empty: slot s holds expert s)
 
     size_t hash() const override {
         size_t seed = primitive::hash();
@@ -84,7 +85,7 @@ struct gather_matmul : public primitive_base<gather_matmul> {
                u1_zp == rhs_casted.u1_zp && scales_fp8 == rhs_casted.scales_fp8 && weights_ptq1 == rhs_casted.weights_ptq1 &&
                weights_q1raw == rhs_casted.weights_q1raw && cache_path == rhs_casted.cache_path &&
                cache_offset == rhs_casted.cache_offset && cache_expert_bytes == rhs_casted.cache_expert_bytes &&
-               cache_total == rhs_casted.cache_total;
+               cache_total == rhs_casted.cache_total && cache_init == rhs_casted.cache_init;
     }
 
     void save(BinaryOutputBuffer& ob) const override {
@@ -103,6 +104,7 @@ struct gather_matmul : public primitive_base<gather_matmul> {
         ob << cache_offset;
         ob << cache_expert_bytes;
         ob << cache_total;
+        ob << cache_init;
     }
 
     void load(BinaryInputBuffer& ib) override {
@@ -121,6 +123,7 @@ struct gather_matmul : public primitive_base<gather_matmul> {
         ib >> cache_offset;
         ib >> cache_expert_bytes;
         ib >> cache_total;
+        ib >> cache_init;
     }
 };
 }  // namespace cldnn

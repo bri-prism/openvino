@@ -15,6 +15,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -1193,6 +1195,43 @@ static size_t expert_cache_slots(const GgufWeight& source, const ov::Shape& raw_
     return static_cast<size_t>(n);
 }
 
+// OV_GGUF_EXPERT_CACHE_INIT=<file>: lines "<layer> e0,e1,..." (experts by expected use). A tensor blk.<layer>.*_exps
+// starts with the first N listed experts (missing or invalid entries fall back to the smallest unused ids).
+static std::vector<int64_t> expert_cache_init(const std::string& name, size_t slots, size_t total) {
+    static const std::map<int, std::vector<int64_t>> lists = [] {
+        std::map<int, std::vector<int64_t>> m;
+        const char* path = std::getenv("OV_GGUF_EXPERT_CACHE_INIT");
+        if (!path || !*path)
+            return m;
+        std::ifstream f(path);
+        OPENVINO_ASSERT(f, "[GGUF] cannot read OV_GGUF_EXPERT_CACHE_INIT file ", path);
+        int layer;
+        std::string ids;
+        while (f >> layer >> ids) {
+            std::stringstream ss(ids);
+            std::string tok;
+            while (std::getline(ss, tok, ','))
+                m[layer].push_back(std::stoll(tok));
+        }
+        return m;
+    }();
+    std::vector<int64_t> out;
+    std::vector<char> used(total, 0);
+    if (name.rfind("blk.", 0) == 0) {
+        const auto it = lists.find(std::atoi(name.c_str() + 4));
+        if (it != lists.end())
+            for (int64_t e : it->second)
+                if (out.size() < slots && e >= 0 && static_cast<size_t>(e) < total && !used[static_cast<size_t>(e)]) {
+                    used[static_cast<size_t>(e)] = 1;
+                    out.push_back(e);
+                }
+    }
+    for (size_t e = 0; out.size() < slots && e < total; ++e)
+        if (!used[e])
+            out.push_back(static_cast<int64_t>(e));
+    return out;
+}
+
 ov::Shape mxfp4_packed_shape(const ov::Shape& shape) {
     OPENVINO_ASSERT(shape.size() > 2 && shape.back() % 32 == 0, "Invalid packed MXFP4 expert shape");
     return {1, shape[shape.size() - 3], shape[shape.size() - 2], shape.back() / 32, 17};
@@ -1238,14 +1277,23 @@ std::shared_ptr<ov::Node> make_weight_node(const GgufWeight& source) {
             ov::Shape pool_shape = raw_shape;
             pool_shape[0] = slots;
             auto raw = make_weight_tensor(ov::element::u8, pool_shape);
-            std::memcpy(raw.data(), source.data.data(), raw.get_byte_size());
+            // Slot s starts with expert init[s]: the layer's most used experts when OV_GGUF_EXPERT_CACHE_INIT lists
+            // them, else experts 0..N-1.
+            const auto init = expert_cache_init(source.source_name, slots, raw_shape[0]);
+            std::string init_list;
+            for (size_t s = 0; s < slots; ++s) {
+                std::memcpy(static_cast<uint8_t*>(raw.data()) + s * expert_bytes,
+                            static_cast<const uint8_t*>(source.data.data()) + static_cast<size_t>(init[s]) * expert_bytes,
+                            expert_bytes);
+                init_list += (s ? "," : "") + std::to_string(init[s]);
+            }
             evict_gguf_weight(source);
             blocks = std::make_shared<ov::op::v0::Constant>(raw);
             const auto* base = reinterpret_cast<const uint8_t*>(source.mapped->data());
             const size_t offset = static_cast<size_t>(static_cast<const uint8_t*>(source.data.data()) - base);
             blocks->get_rt_info()["gguf_expert_cache"] = source.path + "|" + std::to_string(offset) + "|" +
                                                          std::to_string(expert_bytes) + "|" +
-                                                         std::to_string(raw_shape[0]);
+                                                         std::to_string(raw_shape[0]) + "|" + init_list;
         } else {
             auto raw = make_weight_tensor(ov::element::u8, raw_shape);
             std::memcpy(raw.data(), source.data.data(), raw.get_byte_size());
