@@ -21,6 +21,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -116,6 +117,26 @@ inline bool weights_need_onednn_grouped(const kernel_impl_params& params) {
 // every member and reads every missed expert's bytes for all members in one concurrent batch; the other members then
 // reuse its remapped ids without waiting on the queue. Multi-token launches (prefill) run per member in passes.
 
+// OV_GPU_EXPERT_CACHE_STATS=1: time spent waiting for the router (queue drain), reading, and planning, printed at exit.
+struct ExpertStats {
+    double wait_ms = 0, read_ms = 0, plan_ms = 0;
+    uint64_t leads = 0, follows = 0, passes = 0, reads = 0, read_bytes = 0;
+    bool on = std::getenv("OV_GPU_EXPERT_CACHE_STATS") != nullptr;
+    ~ExpertStats() {
+        if (on)
+            std::fprintf(stderr, "[expert-cache stats] leads %llu follows %llu passes %llu | wait %.1f ms, read %.1f ms (%llu reads, %.2f GB), plan %.1f ms\n",
+                         (unsigned long long)leads, (unsigned long long)follows, (unsigned long long)passes, wait_ms, read_ms,
+                         (unsigned long long)reads, read_bytes / 1e9, plan_ms);
+    }
+    static ExpertStats& get() {
+        static ExpertStats st;
+        return st;
+    }
+};
+inline double ms_since(std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+}
+
 // Process-wide unbuffered reader: one overlapped handle per file and a reusable staging arena. Data returned by read()
 // stays valid until the next read(); every caller drains the queue before reading again, so pending copies are done.
 class ExpertReader {
@@ -142,6 +163,7 @@ public:
             total += len[i];
         }
         reserve(static_cast<size_t>(total));
+        const auto t_read = std::chrono::steady_clock::now();
 #ifdef _WIN32
         std::vector<OVERLAPPED> ovs(reqs.size());
         while (m_events.size() < reqs.size())
@@ -171,6 +193,10 @@ public:
             reqs[i].data = m_arena + off[i] + (reqs[i].begin - a0[i]);
         m_reads += reqs.size();
         m_bytes += total;
+        auto& st = ExpertStats::get();
+        st.read_ms += ms_since(t_read);
+        st.reads += reqs.size();
+        st.read_bytes += total;
     }
 
 private:
@@ -761,6 +787,7 @@ private:
         if (decode && !cache.leads() && group.step != cache.seen && group.remap.size() == n &&
             std::find(group.synced.begin(), group.synced.end(), &cache) != group.synced.end()) {
             cache.seen = group.step;
+            ++ExpertStats::get().follows;
             std::vector<event::ptr> deps = events;
             deps.push_back(remap_mem->copy_from(stream, group.remap.data(), 0, 0, n * sizeof(int32_t), false));
             return launch(deps);
@@ -768,14 +795,21 @@ private:
 
         auto ids_mem = instance.input_memory_ptr(gather_matmul::BGMInputIdx::INDICES);
         OPENVINO_ASSERT(ids_mem->get_layout().data_type == cldnn::data_types::i32, "[GPU] expert cache: ids must be i32");
+        auto& st = ExpertStats::get();
+        auto t_wait = std::chrono::steady_clock::now();
         stream.wait_for_events(events);  // the router's ids must be final before the host reads them
         std::vector<int32_t> ids(n);
         {
             cldnn::mem_lock<int32_t, cldnn::mem_lock_type::read> lk(ids_mem, stream);
             std::memcpy(ids.data(), lk.data(), n * sizeof(int32_t));
         }
+        st.wait_ms += ms_since(t_wait);
         if (decode && cache.leads()) {
+            ++st.leads;
+            const auto t_plan = std::chrono::steady_clock::now();
+            const double r0 = st.read_ms;
             cache.lead_decode(ids, stream);
+            st.plan_ms += ms_since(t_plan) - (st.read_ms - r0);
             std::vector<event::ptr> deps{remap_mem->copy_from(stream, group.remap.data(), 0, 0, n * sizeof(int32_t), false)};
             return launch(deps);
         }
@@ -789,6 +823,7 @@ private:
             if (ev) {
                 stream.wait_for_events({ev});  // the previous pass must be done with the pool slots and remapped ids
             }
+            ++st.passes;
             const size_t covered = cache.plan_pass(ids, done, remap, stream);
             OPENVINO_ASSERT(covered > 0, "[GPU] expert cache: no progress (", left, " positions left)");
             left -= covered;
