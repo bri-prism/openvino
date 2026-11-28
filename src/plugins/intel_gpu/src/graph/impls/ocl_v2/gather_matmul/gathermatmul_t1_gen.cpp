@@ -156,7 +156,11 @@ Arguments GatherMatmulT1Generator::get_arguments_desc(const RuntimeParams& param
     args.push_back({ArgumentDescriptor::Types::INPUT, gather_matmul::BGMInputIdx::INPUT});
     args.push_back({ArgumentDescriptor::Types::INPUT, gather_matmul::BGMInputIdx::WEIGHT});
     args.push_back({ArgumentDescriptor::Types::OUTPUT, 0});
-    args.push_back({ArgumentDescriptor::Types::INPUT, gather_matmul::BGMInputIdx::INDICES});
+    if (params.typed_desc<gather_matmul>()->cache_total > 0) {
+        args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 23});  // expert cache: ids remapped to pool slots
+    } else {
+        args.push_back({ArgumentDescriptor::Types::INPUT, gather_matmul::BGMInputIdx::INDICES});
+    }
     if (!raw_blocks(*params.typed_desc<gather_matmul>())) {
         args.push_back({ArgumentDescriptor::Types::INPUT, gather_matmul::BGMInputIdx::WEIGHT_SCALE});
     }

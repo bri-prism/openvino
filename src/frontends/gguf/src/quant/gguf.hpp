@@ -96,6 +96,7 @@ struct GgufWeight {
     std::string source_name;
     bool native = true;
     std::shared_ptr<ov::MappedMemory> mapped;
+    std::string path;  // source GGUF file; the byte offset of `data` in it is data.data() - mapped->data()
 
     GgufWeight() = default;
     GgufWeight(const ov::Tensor& tensor);

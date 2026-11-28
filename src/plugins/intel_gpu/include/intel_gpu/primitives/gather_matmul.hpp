@@ -50,6 +50,12 @@ struct gather_matmul : public primitive_base<gather_matmul> {
     // GGUF Q1_0 blocks read as stored: WEIGHT is u8 [n_all_experts, N, K / 128 * 18], each block the f16 scale d, then
     // 128 bits, least significant first, value (2b - 1) * d. No WEIGHT_SCALE input. t1_k is the logical K.
     bool weights_q1raw = false;
+    // Expert cache (raw blocks only, OV_GGUF_EXPERT_CACHE): WEIGHT holds cache_slots < cache_total experts. The others
+    // are read on demand from cache_path at cache_offset + expert * cache_expert_bytes, LRU per primitive instance.
+    std::string cache_path;
+    uint64_t cache_offset = 0;
+    uint64_t cache_expert_bytes = 0;
+    int64_t cache_total = 0;
 
     size_t hash() const override {
         size_t seed = primitive::hash();
@@ -63,6 +69,8 @@ struct gather_matmul : public primitive_base<gather_matmul> {
         seed = hash_combine(seed, scales_fp8);
         seed = hash_combine(seed, weights_ptq1);
         seed = hash_combine(seed, weights_q1raw);
+        seed = hash_combine(seed, cache_offset);
+        seed = hash_combine(seed, cache_total);
         return seed;
     }
 
@@ -74,7 +82,9 @@ struct gather_matmul : public primitive_base<gather_matmul> {
         return has_bias == rhs_casted.has_bias && has_zp == rhs_casted.has_zp && n_activated_experts == rhs_casted.n_activated_experts &&
                weights_t1 == rhs_casted.weights_t1 && t1_k == rhs_casted.t1_k && weights_u1 == rhs_casted.weights_u1 &&
                u1_zp == rhs_casted.u1_zp && scales_fp8 == rhs_casted.scales_fp8 && weights_ptq1 == rhs_casted.weights_ptq1 &&
-               weights_q1raw == rhs_casted.weights_q1raw;
+               weights_q1raw == rhs_casted.weights_q1raw && cache_path == rhs_casted.cache_path &&
+               cache_offset == rhs_casted.cache_offset && cache_expert_bytes == rhs_casted.cache_expert_bytes &&
+               cache_total == rhs_casted.cache_total;
     }
 
     void save(BinaryOutputBuffer& ob) const override {
@@ -89,6 +99,10 @@ struct gather_matmul : public primitive_base<gather_matmul> {
         ob << scales_fp8;
         ob << weights_ptq1;
         ob << weights_q1raw;
+        ob << cache_path;
+        ob << cache_offset;
+        ob << cache_expert_bytes;
+        ob << cache_total;
     }
 
     void load(BinaryInputBuffer& ib) override {
@@ -103,6 +117,10 @@ struct gather_matmul : public primitive_base<gather_matmul> {
         ib >> scales_fp8;
         ib >> weights_ptq1;
         ib >> weights_q1raw;
+        ib >> cache_path;
+        ib >> cache_offset;
+        ib >> cache_expert_bytes;
+        ib >> cache_total;
     }
 };
 }  // namespace cldnn

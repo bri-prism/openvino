@@ -384,7 +384,14 @@ bool MaterializeGGUFWeights::run_on_model(const std::shared_ptr<ov::Model>& mode
     for (const auto& node : model->get_ordered_ops())
         if (const auto weight = ov::as_type_ptr<GGUFConstant>(node)) {
             auto materialized = weight->materialize();
-            OPENVINO_ASSERT(materialized->get_output_partial_shape(0) == weight->get_output_partial_shape(0) &&
+            // OV_GGUF_EXPERT_CACHE: a routed-expert tensor materializes as an N-slot pool, so only dim 0 may shrink.
+            const auto& ms = materialized->get_output_partial_shape(0);
+            const auto& ws = weight->get_output_partial_shape(0);
+            const bool cache_pool = std::getenv("OV_GGUF_EXPERT_CACHE") &&
+                                    weight->source().source_name.find("_exps.") != std::string::npos && ms.rank() == ws.rank() &&
+                                    ms.rank().is_static() && ms.rank().get_length() == 3 && ms[1] == ws[1] && ms[2] == ws[2] &&
+                                    ms[0].is_static() && ws[0].is_static() && ms[0].get_length() < ws[0].get_length();
+            OPENVINO_ASSERT((cache_pool || ms == ws) &&
                                 materialized->get_output_element_type(0) == weight->get_output_element_type(0),
                             "Materialized GGUF weight has unexpected shape or type: ",
                             weight->source().source_name);

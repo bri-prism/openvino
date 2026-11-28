@@ -220,6 +220,29 @@ static void CreateGatherMatmulRawOp(ProgramBuilder& p, const std::shared_ptr<ov:
     bgm.weights_ptq1 = op->get_block_bytes() == 28;
     bgm.weights_q1raw = op->get_block_bytes() == 18;
     bgm.t1_k = op->get_k();
+    // Expert cache (GGUF FE, OV_GGUF_EXPERT_CACHE): the blocks hold only the first N experts; "path|offset|bytes|E"
+    // says where every expert lives in the source file.
+    const auto& rti = blocks->get_rt_info();
+    if (auto it = rti.find("gguf_expert_cache"); it != rti.end()) {
+        const auto spec = it->second.as<std::string>();
+        const auto p3 = spec.rfind('|'), p2 = spec.rfind('|', p3 - 1), p1 = spec.rfind('|', p2 - 1);
+        OPENVINO_ASSERT(p1 != std::string::npos && p1 < p2 && p2 < p3, "GatherMatmulRaw: bad gguf_expert_cache '", spec, "'");
+        bgm.cache_path = spec.substr(0, p1);
+        bgm.cache_offset = std::stoull(spec.substr(p1 + 1, p2 - p1 - 1));
+        bgm.cache_expert_bytes = std::stoull(spec.substr(p2 + 1, p3 - p2 - 1));
+        bgm.cache_total = std::stoll(spec.substr(p3 + 1));
+        const auto& bs = blocks->get_shape();
+        OPENVINO_ASSERT(bgm.cache_expert_bytes == bs[1] * bs[2] && static_cast<size_t>(bgm.cache_total) > bs[0],
+                        "GatherMatmulRaw: expert cache spec does not match the slot pool ", blocks->get_shape());
+    } else {
+        static const long long cache_slots = [] {
+            const char* v = std::getenv("OV_GGUF_EXPERT_CACHE");
+            return v ? std::atoll(v) : 0LL;
+        }();
+        // A routed-expert pool that lost its cache spec would silently run with only N experts: fail loud instead.
+        OPENVINO_ASSERT(cache_slots <= 0 || blocks->get_shape()[0] != static_cast<size_t>(cache_slots),
+                        "GatherMatmulRaw ", layerName, ": an ", cache_slots, "-slot expert pool carries no cache spec");
+    }
     p.add_primitive(*op, bgm);
 }
 
