@@ -24,6 +24,7 @@
 #include <cstring>
 #include <memory>
 #include <vector>
+#include <map>
 #ifdef _WIN32
 #    ifndef NOMINMAX
 #        define NOMINMAX
@@ -109,6 +110,128 @@ inline bool weights_need_onednn_grouped(const kernel_impl_params& params) {
 // file. Per primitive instance an LRU maps expert -> slot; a miss reads the expert's raw blocks from the file into the
 // least recently used slot that the current pass does not need. Ids are remapped to slots on the host (UMA: reading
 // them is a mapped read once the router kernels finish) and reach the kernel through internal buffer 23.
+//
+// The GatherMatmuls that share one router output (a MoE layer's gate, up and down) form a group. All members see the
+// same ids, so their residency is identical. For decode (one token) the first member (leader) plans the token for
+// every member and reads every missed expert's bytes for all members in one concurrent batch; the other members then
+// reuse its remapped ids without waiting on the queue. Multi-token launches (prefill) run per member in passes.
+
+// Process-wide unbuffered reader: one overlapped handle per file and a reusable staging arena. Data returned by read()
+// stays valid until the next read(); every caller drains the queue before reading again, so pending copies are done.
+class ExpertReader {
+public:
+    struct Req {
+        const std::string* path;
+        uint64_t begin;
+        uint64_t bytes;
+        const uint8_t* data = nullptr;
+    };
+    static ExpertReader& get() {
+        static ExpertReader r;
+        return r;
+    }
+    void read(std::vector<Req>& reqs) {
+        if (reqs.empty())
+            return;
+        std::vector<uint64_t> a0(reqs.size()), len(reqs.size()), off(reqs.size());
+        uint64_t total = 0;
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            a0[i] = reqs[i].begin / kAlign * kAlign;
+            len[i] = (reqs[i].begin + reqs[i].bytes + kAlign - 1) / kAlign * kAlign - a0[i];
+            off[i] = total;
+            total += len[i];
+        }
+        reserve(static_cast<size_t>(total));
+#ifdef _WIN32
+        std::vector<OVERLAPPED> ovs(reqs.size());
+        while (m_events.size() < reqs.size())
+            m_events.push_back(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            HANDLE h = handle(*reqs[i].path);
+            ovs[i] = OVERLAPPED{};
+            ovs[i].Offset = static_cast<DWORD>(a0[i] & 0xffffffffu);
+            ovs[i].OffsetHigh = static_cast<DWORD>(a0[i] >> 32);
+            ResetEvent(m_events[i]);
+            ovs[i].hEvent = m_events[i];
+            if (!ReadFile(h, m_arena + off[i], static_cast<DWORD>(len[i]), nullptr, &ovs[i]))
+                OPENVINO_ASSERT(GetLastError() == ERROR_IO_PENDING, "[GPU] expert cache: ReadFile failed (", GetLastError(), ")");
+        }
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            DWORD got = 0;
+            const BOOL ok = GetOverlappedResult(handle(*reqs[i].path), &ovs[i], &got, TRUE);
+            OPENVINO_ASSERT(ok && got >= reqs[i].begin - a0[i] + reqs[i].bytes, "[GPU] expert cache: read failed (", GetLastError(), ")");
+        }
+#else
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            const ssize_t got = pread(handle(*reqs[i].path), m_arena + off[i], len[i], static_cast<off_t>(a0[i]));
+            OPENVINO_ASSERT(got >= static_cast<ssize_t>(reqs[i].begin - a0[i] + reqs[i].bytes), "[GPU] expert cache: read failed");
+        }
+#endif
+        for (size_t i = 0; i < reqs.size(); ++i)
+            reqs[i].data = m_arena + off[i] + (reqs[i].begin - a0[i]);
+        m_reads += reqs.size();
+        m_bytes += total;
+    }
+
+private:
+    static constexpr uint64_t kAlign = 4096;
+    void reserve(size_t bytes) {
+        if (bytes <= m_cap)
+            return;
+#ifdef _WIN32
+        if (m_arena)
+            VirtualFree(m_arena, 0, MEM_RELEASE);
+        m_arena = static_cast<uint8_t*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+        std::free(m_arena);
+        m_arena = static_cast<uint8_t*>(std::aligned_alloc(kAlign, (bytes + kAlign - 1) / kAlign * kAlign));
+#endif
+        OPENVINO_ASSERT(m_arena, "[GPU] expert cache: staging allocation failed");
+        m_cap = bytes;
+    }
+#ifdef _WIN32
+    HANDLE handle(const std::string& path) {
+        auto it = m_handles.find(path);
+        if (it != m_handles.end())
+            return it->second;
+        const int wn = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+        std::wstring wpath(static_cast<size_t>(wn), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wn);
+        HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        OPENVINO_ASSERT(h != INVALID_HANDLE_VALUE, "[GPU] expert cache: cannot open ", path);
+        m_handles[path] = h;
+        return h;
+    }
+    std::map<std::string, HANDLE> m_handles;
+    std::vector<HANDLE> m_events;
+#else
+    int handle(const std::string& path) {
+        auto it = m_handles.find(path);
+        if (it != m_handles.end())
+            return it->second;
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        OPENVINO_ASSERT(fd >= 0, "[GPU] expert cache: cannot open ", path);
+        m_handles[path] = fd;
+        return fd;
+    }
+    std::map<std::string, int> m_handles;
+#endif
+    uint8_t* m_arena = nullptr;
+    size_t m_cap = 0;
+
+public:
+    uint64_t m_reads = 0, m_bytes = 0;
+};
+
+class ExpertCache;
+struct ExpertGroup {
+    std::vector<ExpertCache*> members;  // members[0] leads decode
+    uint64_t step = 0;
+    std::vector<int32_t> remap;         // the leader's remapped ids for `step`
+    std::vector<ExpertCache*> synced;   // members the leader updated for `step`
+};
+
 class ExpertCache {
 public:
     ExpertCache(std::string path, uint64_t offset, uint64_t expert_bytes, int64_t total, size_t slots)
@@ -119,29 +242,93 @@ public:
             m_expert_in[s] = static_cast<int32_t>(s);
         }
         m_trace = std::getenv("OV_GPU_EXPERT_CACHE_TRACE") != nullptr;
+        m_mutate = std::getenv("OV_GPU_EXPERT_CACHE_MUTATE") != nullptr;
     }
     ExpertCache(const ExpertCache&) = delete;
     ExpertCache& operator=(const ExpertCache&) = delete;
     ~ExpertCache() {
+        if (m_group) {
+            auto& mem = m_group->members;
+            mem.erase(std::remove(mem.begin(), mem.end(), this), mem.end());
+            auto& syn = m_group->synced;
+            syn.erase(std::remove(syn.begin(), syn.end(), this), syn.end());
+        }
         if (m_trace)
             std::fprintf(stderr, "[expert-cache] %s+%llu: %llu misses\n", m_path.c_str(), static_cast<unsigned long long>(m_offset),
                          static_cast<unsigned long long>(m_misses));
-#ifdef _WIN32
-        if (m_file && m_file != INVALID_HANDLE_VALUE)
-            CloseHandle(m_file);
-        if (m_buf)
-            VirtualFree(m_buf, 0, MEM_RELEASE);
-#else
-        if (m_fd >= 0)
-            close(m_fd);
-        std::free(m_buf);
-#endif
     }
 
-    // One pass over the positions not done yet: resident experts keep their slot; missing ones take LRU slots not used
-    // in this pass until it is full. Writes remap (slot or -1), marks covered positions done, returns how many.
-    size_t plan_pass(const std::vector<int32_t>& ids, std::vector<char>& done, std::vector<int32_t>& remap,
-                     cldnn::memory& pool, cldnn::stream& stream) {
+    void join(const std::string& key, cldnn::memory::ptr pool) {
+        static std::map<std::string, std::shared_ptr<ExpertGroup>> groups;
+        auto& g = groups[key];
+        if (!g)
+            g = std::make_shared<ExpertGroup>();
+        m_group = g;
+        m_pool = std::move(pool);
+        g->members.push_back(this);
+    }
+    ExpertGroup& group() { return *m_group; }
+    size_t slots() const { return m_slots; }
+    bool leads() const { return m_group->members.front() == this; }
+    uint64_t seen = 0;
+
+    // Decode, leader: plan one token for every member of the group and load the missing experts for all of them
+    // with one concurrent read. Returns the remapped ids (also kept in the group for the other members).
+    void lead_decode(const std::vector<int32_t>& ids, cldnn::stream& stream) {
+        auto& g = *m_group;
+        const auto members = g.members;
+        for (auto* m : members)
+            ++m->m_tick;
+        std::vector<char> in_pass(m_slots, 0);
+        std::vector<int32_t> remap(ids.size(), -1);
+        std::vector<std::pair<int32_t, int32_t>> misses;  // (expert, slot)
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const int32_t e = ids[i];
+            OPENVINO_ASSERT(e >= 0 && e < m_total, "[GPU] expert cache: expert id ", e, " out of range ", m_total);
+            const int32_t s = m_slot_of[static_cast<size_t>(e)];
+            if (s >= 0) {
+                remap[i] = s;
+                in_pass[static_cast<size_t>(s)] = 1;
+                for (auto* m : members)
+                    m->m_last_use[static_cast<size_t>(s)] = m->m_tick;
+            }
+        }
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (remap[i] >= 0)
+                continue;
+            const int32_t e = ids[i];
+            int32_t s = m_slot_of[static_cast<size_t>(e)];
+            if (s < 0) {
+                s = victim(in_pass);
+                OPENVINO_ASSERT(s >= 0, "[GPU] expert cache: one token needs more experts than slots");
+                misses.emplace_back(e, s);
+                for (auto* m : members)
+                    m->assign(e, s);
+            }
+            remap[i] = s;
+            in_pass[static_cast<size_t>(s)] = 1;
+            for (auto* m : members)
+                m->m_last_use[static_cast<size_t>(s)] = m->m_tick;
+        }
+        std::vector<ExpertReader::Req> reqs;
+        std::vector<std::pair<ExpertCache*, int32_t>> dst;
+        for (const auto& [e, s] : misses)
+            for (auto* m : members) {
+                reqs.push_back(m->request(e));
+                dst.emplace_back(m, s);
+            }
+        ExpertReader::get().read(reqs);
+        for (size_t i = 0; i < reqs.size(); ++i)
+            dst[i].first->commit(reqs[i].data, dst[i].second, stream, false);
+        g.remap = std::move(remap);
+        g.synced = members;
+        ++g.step;
+        seen = g.step;
+    }
+
+    // One pass (this member alone) over the positions not done yet: resident experts keep their slot; missing ones take
+    // LRU slots not used in this pass until it is full. Writes remap (slot or -1), marks covered positions done.
+    size_t plan_pass(const std::vector<int32_t>& ids, std::vector<char>& done, std::vector<int32_t>& remap, cldnn::stream& stream) {
         ++m_tick;
         std::vector<char> in_pass(m_slots, 0);
         std::fill(remap.begin(), remap.end(), -1);
@@ -151,36 +338,48 @@ public:
                 continue;
             const int32_t e = ids[i];
             OPENVINO_ASSERT(e >= 0 && e < m_total, "[GPU] expert cache: expert id ", e, " out of range ", m_total);
-            const int32_t s = m_slot_of[e];
+            const int32_t s = m_slot_of[static_cast<size_t>(e)];
             if (s >= 0) {
                 remap[i] = s;
-                in_pass[s] = 1;
-                m_last_use[s] = m_tick;
+                in_pass[static_cast<size_t>(s)] = 1;
+                m_last_use[static_cast<size_t>(s)] = m_tick;
                 done[i] = 1;
                 ++covered;
             }
         }
+        std::vector<ExpertReader::Req> reqs;
+        std::vector<int32_t> dst;
         for (size_t i = 0; i < ids.size(); ++i) {
             if (done[i])
                 continue;
             const int32_t e = ids[i];
-            int32_t s = m_slot_of[e];
+            int32_t s = m_slot_of[static_cast<size_t>(e)];
             if (s < 0) {
                 s = victim(in_pass);
                 if (s < 0)
                     continue;  // the pass is full: this expert waits for the next one
-                load(e, s, pool, stream);
+                assign(e, s);
+                reqs.push_back(request(e));
+                dst.push_back(s);
             }
             remap[i] = s;
-            in_pass[s] = 1;
-            m_last_use[s] = m_tick;
+            in_pass[static_cast<size_t>(s)] = 1;
+            m_last_use[static_cast<size_t>(s)] = m_tick;
             done[i] = 1;
             ++covered;
+        }
+        for (size_t b = 0; b < reqs.size(); b += kBatch) {
+            std::vector<ExpertReader::Req> chunk(reqs.begin() + b, reqs.begin() + std::min(reqs.size(), b + kBatch));
+            ExpertReader::get().read(chunk);
+            for (size_t i = 0; i < chunk.size(); ++i)
+                commit(chunk[i].data, dst[b + i], stream, true);  // blocking: the arena is reused by the next chunk
         }
         return covered;
     }
 
 private:
+    static constexpr size_t kBatch = 32;
+
     int32_t victim(const std::vector<char>& in_pass) const {
         int32_t best = -1;
         for (size_t s = 0; s < m_slots; ++s) {
@@ -189,50 +388,7 @@ private:
         }
         return best;
     }
-
-    void open_file() {
-        m_buf_size = static_cast<size_t>(m_bytes + 2 * kAlign);
-#ifdef _WIN32
-        const int wn = MultiByteToWideChar(CP_UTF8, 0, m_path.c_str(), -1, nullptr, 0);
-        std::wstring wpath(static_cast<size_t>(wn), L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, m_path.c_str(), -1, wpath.data(), wn);
-        m_file = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                             FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS, nullptr);
-        OPENVINO_ASSERT(m_file != INVALID_HANDLE_VALUE, "[GPU] expert cache: cannot open ", m_path);
-        m_buf = static_cast<uint8_t*>(VirtualAlloc(nullptr, m_buf_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-#else
-        m_fd = ::open(m_path.c_str(), O_RDONLY);
-        OPENVINO_ASSERT(m_fd >= 0, "[GPU] expert cache: cannot open ", m_path);
-        m_buf = static_cast<uint8_t*>(std::aligned_alloc(kAlign, (m_buf_size + kAlign - 1) / kAlign * kAlign));
-#endif
-        OPENVINO_ASSERT(m_buf, "[GPU] expert cache: staging allocation failed");
-    }
-
-    // Unbuffered read of expert e (the sector-aligned superset of its bytes), then a copy into pool slot s.
-    void load(int32_t e, int32_t s, cldnn::memory& pool, cldnn::stream& stream) {
-        if (!m_buf)
-            open_file();
-        // OV_GPU_EXPERT_CACHE_MUTATE=1 (gate control only): a miss loads the NEXT expert's bytes, so a logits check
-        // that cannot tell this apart from the real path proves nothing.
-        static const bool mutate = std::getenv("OV_GPU_EXPERT_CACHE_MUTATE") != nullptr;
-        const int64_t src_e = mutate ? (static_cast<int64_t>(e) + 1) % m_total : e;
-        const uint64_t begin = m_offset + static_cast<uint64_t>(src_e) * m_bytes;
-        const uint64_t a0 = begin / kAlign * kAlign;
-        const uint64_t a1 = (begin + m_bytes + kAlign - 1) / kAlign * kAlign;
-        const size_t len = static_cast<size_t>(a1 - a0);
-        OPENVINO_ASSERT(len <= m_buf_size, "[GPU] expert cache: staging too small");
-#ifdef _WIN32
-        OVERLAPPED ov{};
-        ov.Offset = static_cast<DWORD>(a0 & 0xffffffffu);
-        ov.OffsetHigh = static_cast<DWORD>(a0 >> 32);
-        DWORD got = 0;
-        const BOOL ok = ReadFile(m_file, m_buf, static_cast<DWORD>(len), &got, &ov);
-        OPENVINO_ASSERT(ok && got >= begin - a0 + m_bytes, "[GPU] expert cache: read failed for expert ", e, " (", GetLastError(), ")");
-#else
-        const ssize_t got = pread(m_fd, m_buf, len, static_cast<off_t>(a0));
-        OPENVINO_ASSERT(got >= static_cast<ssize_t>(begin - a0 + m_bytes), "[GPU] expert cache: read failed for expert ", e);
-#endif
-        pool.copy_from(stream, m_buf + (begin - a0), 0, static_cast<size_t>(s) * static_cast<size_t>(m_bytes), static_cast<size_t>(m_bytes), true);
+    void assign(int32_t e, int32_t s) {
         const int32_t old = m_expert_in[static_cast<size_t>(s)];
         if (old >= 0)
             m_slot_of[static_cast<size_t>(old)] = -1;
@@ -243,8 +399,15 @@ private:
             std::fprintf(stderr, "[expert-cache] %s+%llu: expert %d -> slot %d (evicts %d)\n", m_path.c_str(),
                          static_cast<unsigned long long>(m_offset), e, s, old);
     }
+    ExpertReader::Req request(int32_t e) const {
+        // OV_GPU_EXPERT_CACHE_MUTATE=1 (gate control only): a miss loads the NEXT expert's bytes.
+        const int64_t src = m_mutate ? (static_cast<int64_t>(e) + 1) % m_total : e;
+        return ExpertReader::Req{&m_path, m_offset + static_cast<uint64_t>(src) * m_bytes, m_bytes};
+    }
+    void commit(const uint8_t* data, int32_t s, cldnn::stream& stream, bool blocking) {
+        m_pool->copy_from(stream, data, 0, static_cast<size_t>(s) * static_cast<size_t>(m_bytes), static_cast<size_t>(m_bytes), blocking);
+    }
 
-    static constexpr uint64_t kAlign = 4096;
     std::string m_path;
     uint64_t m_offset, m_bytes;
     int64_t m_total;
@@ -252,14 +415,9 @@ private:
     std::vector<int32_t> m_slot_of, m_expert_in;
     std::vector<uint64_t> m_last_use;
     uint64_t m_tick = 0, m_misses = 0;
-    bool m_trace = false;
-    uint8_t* m_buf = nullptr;
-    size_t m_buf_size = 0;
-#ifdef _WIN32
-    HANDLE m_file = nullptr;
-#else
-    int m_fd = -1;
-#endif
+    bool m_trace = false, m_mutate = false;
+    cldnn::memory::ptr m_pool;
+    std::shared_ptr<ExpertGroup> m_group;
 };
 
 enum GatherMatmulInternalBufferIdx {
@@ -572,27 +730,57 @@ private:
     // Shared by clones of this impl (same weights pool, same residency).
     std::shared_ptr<ExpertCache> m_expert_cache;
 
-    // Expert cache: resolve this launch's experts on the host in one or more passes. A pass holds at most `slots`
-    // distinct experts; positions outside it get slot -1 and keep the output written by the pass that computes them.
+    // Expert cache: resolve this launch's experts on the host. Decode: the group leader plans and loads for all
+    // members; the others reuse its remap with no queue wait. Otherwise one or more passes per member (a pass holds at
+    // most `slots` distinct experts; positions outside it get slot -1 and keep the output of the pass that computes them).
     event::ptr execute_expert_cache(const std::vector<event::ptr>& events, primitive_inst& instance) {
         const auto& desc = *instance.get_impl_params()->typed_desc<gather_matmul>();
         auto& stream = instance.get_network().get_stream();
-        auto pool = instance.input_memory_ptr(gather_matmul::BGMInputIdx::WEIGHT);
         if (!m_expert_cache) {
             const size_t slots = instance.get_input_layout(gather_matmul::BGMInputIdx::WEIGHT).get_shape()[0];
             m_expert_cache = std::make_shared<ExpertCache>(desc.cache_path, desc.cache_offset, desc.cache_expert_bytes, desc.cache_total, slots);
+            const auto* ids_src = instance.dependencies().at(gather_matmul::BGMInputIdx::INDICES).first;
+            m_expert_cache->join(ids_src->id() + "@" + std::to_string(reinterpret_cast<uintptr_t>(&instance.get_network())),
+                                 instance.input_memory_ptr(gather_matmul::BGMInputIdx::WEIGHT));
         }
+        auto& cache = *m_expert_cache;
+        auto& group = cache.group();
+        const auto* rtp = static_cast<GatherMatmulRuntimeParams*>(m_rt_params.get());
+        const size_t n = static_cast<size_t>(rtp->n_tokens) * static_cast<size_t>(rtp->top_k);
+        auto remap_mem = instance.get_intermediates_memories().at(23);
+        static const bool no_group = std::getenv("OV_GPU_EXPERT_CACHE_NO_GROUP") != nullptr;
+        const bool decode = !no_group && rtp->n_tokens == 1 && n <= cache.slots();
+
+        auto launch = [&](std::vector<event::ptr> deps) {
+            if (has_stage(t1_quant)) {
+                deps = {execute_stage(deps, instance, t1_quant)};
+            }
+            return execute_stage(deps, instance, t1_gemv);
+        };
+
+        if (decode && !cache.leads() && group.step != cache.seen && group.remap.size() == n &&
+            std::find(group.synced.begin(), group.synced.end(), &cache) != group.synced.end()) {
+            cache.seen = group.step;
+            std::vector<event::ptr> deps = events;
+            deps.push_back(remap_mem->copy_from(stream, group.remap.data(), 0, 0, n * sizeof(int32_t), false));
+            return launch(deps);
+        }
+
         auto ids_mem = instance.input_memory_ptr(gather_matmul::BGMInputIdx::INDICES);
         OPENVINO_ASSERT(ids_mem->get_layout().data_type == cldnn::data_types::i32, "[GPU] expert cache: ids must be i32");
         stream.wait_for_events(events);  // the router's ids must be final before the host reads them
-        const auto* rtp = static_cast<GatherMatmulRuntimeParams*>(m_rt_params.get());
-        const size_t n = static_cast<size_t>(rtp->n_tokens) * static_cast<size_t>(rtp->top_k);
-        std::vector<int32_t> ids(n), remap(n);
+        std::vector<int32_t> ids(n);
         {
             cldnn::mem_lock<int32_t, cldnn::mem_lock_type::read> lk(ids_mem, stream);
             std::memcpy(ids.data(), lk.data(), n * sizeof(int32_t));
         }
-        auto remap_mem = instance.get_intermediates_memories().at(23);
+        if (decode && cache.leads()) {
+            cache.lead_decode(ids, stream);
+            std::vector<event::ptr> deps{remap_mem->copy_from(stream, group.remap.data(), 0, 0, n * sizeof(int32_t), false)};
+            return launch(deps);
+        }
+
+        std::vector<int32_t> remap(n);
         std::vector<char> done(n, 0);
         size_t left = n;
         event::ptr ev;
@@ -601,7 +789,7 @@ private:
             if (ev) {
                 stream.wait_for_events({ev});  // the previous pass must be done with the pool slots and remapped ids
             }
-            const size_t covered = m_expert_cache->plan_pass(ids, done, remap, *pool, stream);
+            const size_t covered = cache.plan_pass(ids, done, remap, stream);
             OPENVINO_ASSERT(covered > 0, "[GPU] expert cache: no progress (", left, " positions left)");
             left -= covered;
             remap_mem->copy_from(stream, remap.data(), 0, 0, n * sizeof(int32_t), true);
