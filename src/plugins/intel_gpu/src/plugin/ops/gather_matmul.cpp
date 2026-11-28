@@ -225,12 +225,20 @@ static void CreateGatherMatmulRawOp(ProgramBuilder& p, const std::shared_ptr<ov:
     const auto& rti = blocks->get_rt_info();
     if (auto it = rti.find("gguf_expert_cache"); it != rti.end()) {
         const auto spec = it->second.as<std::string>();
-        const auto p3 = spec.rfind('|'), p2 = spec.rfind('|', p3 - 1), p1 = spec.rfind('|', p2 - 1);
-        OPENVINO_ASSERT(p1 != std::string::npos && p1 < p2 && p2 < p3, "GatherMatmulRaw: bad gguf_expert_cache '", spec, "'");
-        bgm.cache_path = spec.substr(0, p1);
-        bgm.cache_offset = std::stoull(spec.substr(p1 + 1, p2 - p1 - 1));
-        bgm.cache_expert_bytes = std::stoull(spec.substr(p2 + 1, p3 - p2 - 1));
-        bgm.cache_total = std::stoll(spec.substr(p3 + 1));
+        std::vector<std::string> f;
+        for (size_t a = 0, b; a <= spec.size(); a = b + 1) {
+            b = spec.find('|', a);
+            if (b == std::string::npos)
+                b = spec.size();
+            f.push_back(spec.substr(a, b - a));
+        }
+        OPENVINO_ASSERT(f.size() == 4 || f.size() == 5, "GatherMatmulRaw: bad gguf_expert_cache '", spec, "'");
+        bgm.cache_path = f[0];
+        bgm.cache_offset = std::stoull(f[1]);
+        bgm.cache_expert_bytes = std::stoull(f[2]);
+        bgm.cache_total = std::stoll(f[3]);
+        if (f.size() == 5)
+            bgm.cache_init = f[4];  // slot s initially holds the s-th listed expert
         const auto& bs = blocks->get_shape();
         OPENVINO_ASSERT(bgm.cache_expert_bytes == bs[1] * bs[2] && static_cast<size_t>(bgm.cache_total) > bs[0],
                         "GatherMatmulRaw: expert cache spec does not match the slot pool ", blocks->get_shape());
