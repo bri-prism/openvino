@@ -44,7 +44,7 @@ struct MtTile {
     int mt_m, mt_n, wg_m, wg_n;
 };
 
-GemvTile gemv_tile(size_t K, size_t N, bool integrated) {
+GemvTile gemv_tile(size_t K, size_t N, bool integrated, bool xe3 = false) {
     struct Entry {
         size_t k, n;
         GemvTile t;
@@ -109,6 +109,27 @@ GemvTile gemv_tile(size_t K, size_t N, bool integrated) {
         {5120, 51200, {16, 2, 1}},
         {25600, 5120, {32, 1, 1}},
     };
+    // Arc B390 (Xe3, Panther Lake), M = 1: TernOCL int2_fp16_upcvt sweep of Bonsai 2 4B / 9B shapes, wgn x ls x u,
+    // 2 GiB rotating weights, device-event time (system32-08, 12-02). Only shapes that gained >= 3% over the
+    // previous pick (igpu table or the N-based default); the rest keep it.
+    static const Entry xe3_tiles[] = {
+        {2560, 4096, {64, 2, 1}},     // 4B attn_gate         1.07x
+        {2560, 18432, {64, 4, 1}},    // 4B gate_up (merged)  1.06x
+        {4096, 1024, {128, 8, 2}},    // 9B attn_k / attn_v   1.15x
+        {4096, 4096, {128, 8, 1}},    // 9B attn_gate / o / ssm_out 1.04x
+        {4096, 12288, {32, 8, 1}},    // 9B ffn_gate / ffn_up 1.10x
+        {4096, 24576, {64, 4, 1}},    // 9B gate_up (merged)  1.07x
+        {12288, 4096, {128, 8, 1}},   // 9B ffn_down          1.06x
+        // 27B shapes deliberately absent: the standalone sweep favoured (64,4,1)/(32,8,1) tiles by 1.06-1.49x, but in the
+        // full model they made decode slower (TPOT 96.9 vs 92.4 ms, two interleaved A/Bs), so 27B keeps the igpu table.
+    };
+    if (xe3) {
+        for (const auto& e : xe3_tiles) {
+            if (e.k == K && e.n == N) {
+                return e.t;
+            }
+        }
+    }
     if (integrated) {
         for (const auto& e : igpu) {
             if (e.k == K && e.n == N) {
@@ -306,6 +327,7 @@ struct fully_connected_ternocl_int2 : typed_primitive_impl<fully_connected> {
     bool _out_f32 = false;
     size_t _had_block = 0;
     bool _integrated = false;
+    bool _xe3 = false;  // Arc B390 tile table, opt-in with GPU_TERNOCL_XE3_TILES=1
     // GPU_TERNOCL_INT2_INT8_PREFILL: M > 8 on the int2 x int8 DPAS GEMM (activations quantized per 128-group).
     bool _int8_prefill = false;
 
@@ -350,6 +372,9 @@ struct fully_connected_ternocl_int2 : typed_primitive_impl<fully_connected> {
     void attach(ocl_engine& engine, const fully_connected& desc) {
         _engine = &engine;
         _integrated = engine.get_device_info().dev_type == device_type::integrated_gpu;
+        // Opt-in: in the CB path at 5.3K context the Xe3 tiles gave 9B +3.8% decode, but in the stateful path at short
+        // context they were slower (TPOT 30.1-31.3 vs 28.4-29.3 ms), so they are not the default (system32-08, 12-02).
+        _xe3 = engine.get_device_info().arch == gpu_arch::xe3 && std::getenv("GPU_TERNOCL_XE3_TILES") != nullptr;
         _programs = TernoclProgramCache::get(engine);
         _had_signs = nullptr;
         if (desc.hadamard_block != 0 && !desc.hadamard_signs.empty()) {
@@ -456,7 +481,7 @@ protected:
         std::string opts = "-cl-std=CL3.0";
         if (M <= 8) {
             const int sgm = 1 << launch_class(M);
-            l.g = gemv_tile(_K, _N, _integrated);
+            l.g = gemv_tile(_K, _N, _integrated, _xe3);
             opts += " -DSGM=" + std::to_string(sgm) + " -DNSG_N=" + std::to_string(l.g.wgn / 16) + " -DLS=" + std::to_string(l.g.ls) +
                     " -DU=" + std::to_string(l.g.u) + " -DPF=0";
             l.k = make_kernel(*_engine, _programs->get_program(*_engine, kTernoclUpcvtSource, opts + epi_opts()), "int2_fp16_upcvt_gemm");

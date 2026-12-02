@@ -60,6 +60,22 @@ bool gathermatmul_t1_dpas_supported(const RuntimeParams& params) {
     return groups > 0 && k == groups * 128 && k % unit_values(fmt_of(*desc)) == 0;
 }
 
+bool expert_cache_dpas_prefill_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("OV_GPU_EXPERT_CACHE_DPAS_PREFILL");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return enabled;
+}
+
+size_t gathermatmul_t1_dpas_expert_count(const RuntimeParams& params) {
+    const auto desc = params.typed_desc<gather_matmul>();
+    // Runtime pools may grow beyond the compiled weight layout. Size the expert domain for any legal slot.
+    if (desc->cache_total > 0 && expert_cache_dpas_prefill_enabled())
+        return static_cast<size_t>(desc->cache_total);
+    return params.get_input_layout(gather_matmul::BGMInputIdx::WEIGHT).get_shape()[0];
+}
+
 size_t gathermatmul_t1_dpas_min_tokens() {
     static const size_t v = [] {
         const char* e = std::getenv("OV_GPU_GATHERMATMUL_T1_DPAS_MIN_TOKENS");
@@ -69,7 +85,10 @@ size_t gathermatmul_t1_dpas_min_tokens() {
 }
 
 size_t gathermatmul_t1_dpas_max_subtiles(size_t rows, size_t n_experts) {
-    return (rows + 7) / 8 + n_experts;
+    // A launch has only `rows` routed expert IDs, so it cannot reference more than
+    // min(rows, n_experts) distinct experts. Keep the scratch bound tight for short
+    // prompts when the resident pool is larger than the routed batch.
+    return (rows + 7) / 8 + std::min(rows, n_experts);
 }
 
 size_t gathermatmul_t1_dpas_xd_elems(const RuntimeParams& params, size_t max_subtiles) {
@@ -86,7 +105,7 @@ JitConstants GatherMatmulT1DpasGenerator::get_jit_constants(const RuntimeParams&
     jit.make("STAGE", m_stage);
     jit.make("K_SIZE", static_cast<size_t>(desc->t1_k));
     jit.make("N_SIZE", weight_shape[1]);
-    jit.make("N_EXPERTS", weight_shape[0]);
+    jit.make("N_EXPERTS", gathermatmul_t1_dpas_expert_count(params));
     jit.make("SUBT", subt(fmt_of(*desc)));
     if (desc->weights_ptq1) {
         jit.make("WEIGHTS_PTQ1", 1);
@@ -123,7 +142,10 @@ Arguments GatherMatmulT1DpasGenerator::get_arguments_desc(const RuntimeParams& p
         ib(T1D_COUNTS);
         break;
     case 2:  // count
-        in(gather_matmul::BGMInputIdx::INDICES);
+        if (params.typed_desc<gather_matmul>()->cache_total > 0)
+            ib(23);  // host-resolved pool slots
+        else
+            in(gather_matmul::BGMInputIdx::INDICES);
         ib(T1D_COUNTS);
         ib(T1D_POS);
         scalar(0);  // rows
@@ -136,7 +158,10 @@ Arguments GatherMatmulT1DpasGenerator::get_arguments_desc(const RuntimeParams& p
         ib(T1D_META);
         break;
     case 4:  // place
-        in(gather_matmul::BGMInputIdx::INDICES);
+        if (params.typed_desc<gather_matmul>()->cache_total > 0)
+            ib(23);  // host-resolved pool slots
+        else
+            in(gather_matmul::BGMInputIdx::INDICES);
         ib(T1D_OFFSETS);
         ib(T1D_POS);
         ib(T1D_ROW_TOKEN);
@@ -195,7 +220,7 @@ DispatchDataFunc GatherMatmulT1DpasGenerator::get_dispatch_data_func() const {
         const auto u1 = fmt_of(*desc);
         const size_t k = static_cast<size_t>(desc->t1_k);
         const auto& weight_shape = params.get_input_layout(gather_matmul::BGMInputIdx::WEIGHT).get_shape();
-        const size_t n = weight_shape[1], n_experts = weight_shape[0];
+        const size_t n = weight_shape[1], n_experts = gathermatmul_t1_dpas_expert_count(params);
         const size_t rows = static_cast<size_t>(rtp->n_tokens) * static_cast<size_t>(rtp->top_k);
         const size_t max_sub = gathermatmul_t1_dpas_max_subtiles(rows, n_experts);
         auto push = [&](int32_t v) {

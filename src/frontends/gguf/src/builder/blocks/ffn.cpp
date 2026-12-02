@@ -186,11 +186,16 @@ std::string moe_ffn(GraphEmitter& e,
     auto selection_probs = probs;
     if (e.has_weight(p + "exp_probs_b.bias"))
         selection_probs = add_bias(e, probs, p + "exp_probs_b.bias", p + "moe_selection_probs");
+    int expert_k = cfg.n_expert_used;
+    if (const char* k = std::getenv("OV_GGUF_PRUNE_TOPK")) {
+        expert_k = std::stoi(k);
+        OPENVINO_ASSERT(expert_k >= 1 && expert_k <= cfg.n_expert, "Invalid OV_GGUF_PRUNE_TOPK");
+    }
     auto selected = e.add_op("GGML_OP_TOP_K",
                              p + "moe_topk",
                              {selection_probs},
                              0,
-                             {{"k", int64_t{cfg.n_expert_used}},
+                             {{"k", int64_t{expert_k}},
                               {"expert_groups", cfg.expert_groups},
                               {"expert_groups_used", cfg.expert_groups_used}});
 

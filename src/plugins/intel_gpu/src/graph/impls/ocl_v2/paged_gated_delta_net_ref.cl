@@ -6,6 +6,7 @@
 #include "include/batch_headers/sub_group_block_read.cl"
 #include "include/batch_headers/sub_group_block_write.cl"
 #include "include/batch_headers/sub_group_shuffle.cl"
+#include "paged_gated_delta_net_type_utils.cl"
 
 #ifndef FUSE_QK_L2NORM
 #    define FUSE_QK_L2NORM 0
@@ -177,6 +178,10 @@ KERNEL(paged_gated_delta_net_ref)
                     const int out_offset = (token * V_HEAD_NUM + h) * V_HEAD_DIM + curr_iv;
                     output[out_offset] = TO_OUTPUT_TYPE(out_val);
                 }
+#if ROUND_STATE
+                for (int ks = 0; ks < K_SLICE_SIZE; ++ks)
+                    state[v_idx][ks] = FUNC(pgdn_round_state)(state[v_idx][ks]);
+#endif
             }
         }
 

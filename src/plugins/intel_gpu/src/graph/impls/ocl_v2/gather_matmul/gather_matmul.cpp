@@ -350,6 +350,25 @@ public:
             std::fprintf(stderr, "[expert-cache] %s+%llu: grown to %zu slots\n", m_path.c_str(), static_cast<unsigned long long>(m_offset), slots);
     }
     size_t slots() const { return m_slots; }
+    // Verify both directions after all miss copies have completed. A slot may represent only one referenced expert.
+    bool verify_resident(const std::vector<int32_t>& ids, const std::vector<int32_t>& remap, size_t& distinct) const {
+        std::vector<int32_t> slot_owner(m_slots, -1);
+        distinct = 0;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const int32_t e = ids[i], slot = remap[i];
+            if (e < 0 || e >= m_total || slot < 0 || static_cast<size_t>(slot) >= m_slots ||
+                m_slot_of[static_cast<size_t>(e)] != slot || m_expert_in[static_cast<size_t>(slot)] != e)
+                return false;
+            auto& owner = slot_owner[static_cast<size_t>(slot)];
+            if (owner < 0) {
+                owner = e;
+                ++distinct;
+            } else if (owner != e) {
+                return false;
+            }
+        }
+        return true;
+    }
     bool leads() const { return m_group->members.front() == this; }
     uint64_t seen = 0;
 
@@ -565,13 +584,16 @@ public:
                          params.input_layouts.size(), (d->weights_t1 || d->weights_u1) ? (int)gathermatmul_t1_dpas_supported(params) : -1);
         }
         if (params.typed_desc<gather_matmul>()->cache_total > 0) {
-            // Expert cache: the dp4a gemv handles every token count (the DPAS prefill groups rows by expert id and would
-            // see pool slots); misses are resolved on the host before each launch.
+            // GEMV handles partial passes; DPAS is enabled only for a fully resolved, verified launch.
             OPENVINO_ASSERT(gathermatmul_t1_raw_gemv_supported(params), "[GPU] expert cache needs the raw dp4a gemv path");
             if (gathermatmul_t1_shared_quant(params)) {
                 add_stage(t1_quant, params);
             }
             add_stage(t1_gemv, params);
+            if (expert_cache_dpas_prefill_enabled() && gathermatmul_t1_dpas_supported(params)) {
+                for (auto& stage : t1d)
+                    add_stage(stage, params);
+            }
             return;
         }
         if (params.typed_desc<gather_matmul>()->weights_ptq1 || params.typed_desc<gather_matmul>()->weights_q1raw) {
@@ -641,7 +663,7 @@ public:
         const bool packed_lowbit = desc->weights_t1 || desc->weights_u1 || desc->weights_ptq1 || desc->weights_q1raw;  // packed bytes; K is t1_k
         size_t k = packed_lowbit ? static_cast<size_t>(desc->t1_k)
                                  : (weight_shape.size() == 4 ? weight_shape[2] * weight_shape[3] : weight_shape[2]);
-        size_t n_all_experts = weight_shape[0];
+        size_t n_all_experts = packed_lowbit ? gathermatmul_t1_dpas_expert_count(params) : weight_shape[0];
         size_t max_groups = n_all_experts * top_k;
 
         if (packed_lowbit) {
@@ -813,6 +835,7 @@ public:
 private:
     // Shared by clones of this impl (same weights pool, same residency).
     std::shared_ptr<ExpertCache> m_expert_cache;
+    bool m_gate_key_printed = false;  // per-primitive DPAS gate trace (bisection), printed once
 
 public:
     [[nodiscard]] cldnn::kernel_arguments_data get_arguments(const cldnn::primitive_inst& instance) const override {
@@ -859,7 +882,58 @@ private:
         auto remap_mem = instance.get_intermediates_memories().at(23);
         static const bool no_group = std::getenv("OV_GPU_EXPERT_CACHE_NO_GROUP") != nullptr;
         // Short launches (decode, and MTP verification of 1 + K tokens) take the group path; long prefill runs per member.
-        const bool decode = !no_group && rtp->n_tokens <= 8 && n <= cache.slots();
+        const size_t min_tokens = gathermatmul_t1_dpas_min_tokens();
+        // Per-primitive DPAS gate for bisection (system32-08, 12-02). Key = this primitive's id | indices input id |
+        // weight input id | off=<expert data offset>. OV_GPU_EXPERT_CACHE_DPAS_LAYERS="a,b" allows only primitives whose
+        // blk index (parsed from the key) equals an entry, or whose key contains an entry as a substring (e.g. off=123);
+        // OV_GPU_EXPERT_CACHE_DPAS_SKIP_LAYERS excludes the same way. Unset = unchanged behaviour.
+        const std::string gate_key = instance.id() + "|" + instance.dependencies().at(gather_matmul::BGMInputIdx::INDICES).first->id() +
+                                     "|" + instance.dependencies().at(gather_matmul::BGMInputIdx::WEIGHT).first->id() +
+                                     "|off=" + std::to_string(desc.cache_offset);
+        const int layer = [&] {
+            const auto p = gate_key.find("blk.");
+            return p == std::string::npos ? -1 : std::atoi(gate_key.c_str() + p + 4);
+        }();
+        auto layer_listed = [&](const char* env) {
+            const char* v = std::getenv(env);
+            if (!v || !*v)
+                return false;
+            const std::string s(v);
+            for (size_t i = 0; i < s.size();) {
+                size_t j = s.find(',', i);
+                if (j == std::string::npos)
+                    j = s.size();
+                const std::string e = s.substr(i, j - i);
+                if (!e.empty()) {
+                    const bool numeric = e.find_first_not_of("0123456789") == std::string::npos;
+                    if ((numeric && layer >= 0 && std::atoi(e.c_str()) == layer) || (!numeric && gate_key.find(e) != std::string::npos))
+                        return true;
+                }
+                i = j + 1;
+            }
+            return false;
+        };
+        if (std::getenv("OV_GPU_GATHERMATMUL_T1_DPAS_TRACE") && !m_gate_key_printed) {
+            m_gate_key_printed = true;
+            std::fprintf(stderr, "[t1-dpas] gate key: %s (layer %d)\n", gate_key.c_str(), layer);
+        }
+        static const bool has_allow = std::getenv("OV_GPU_EXPERT_CACHE_DPAS_LAYERS") != nullptr;
+        const bool layer_ok = (!has_allow || layer_listed("OV_GPU_EXPERT_CACHE_DPAS_LAYERS")) &&
+                              !layer_listed("OV_GPU_EXPERT_CACHE_DPAS_SKIP_LAYERS");
+        const bool dpas_candidate = layer_ok && has_stage(t1d[6]) && min_tokens > 0 &&
+                                    static_cast<size_t>(rtp->n_tokens) >= min_tokens;
+        const bool decode = !dpas_candidate && !no_group && rtp->n_tokens <= 8 && n <= cache.slots();
+        static const bool trace = std::getenv("OV_GPU_GATHERMATMUL_T1_DPAS_TRACE") != nullptr;
+        auto trace_path = [&](size_t distinct, const char* path) {
+            if (trace)
+                std::fprintf(stderr, "[t1-dpas] cache layer %d off=%llu tokens %d distinct %zu path %s\n", layer,
+                             (unsigned long long)desc.cache_offset, rtp->n_tokens, distinct, path);
+        };
+        auto count_distinct = [](const std::vector<int32_t>& values) {
+            auto sorted = values;
+            std::sort(sorted.begin(), sorted.end());
+            return static_cast<size_t>(std::unique(sorted.begin(), sorted.end()) - sorted.begin());
+        };
 
         auto launch = [&](std::vector<event::ptr> deps) {
             if (has_stage(t1_quant)) {
@@ -874,6 +948,8 @@ private:
             ++ExpertStats::get().follows;
             std::vector<event::ptr> deps = events;
             deps.push_back(remap_mem->copy_from(stream, group.remap.data(), 0, 0, n * sizeof(int32_t), false));
+            if (trace)
+                trace_path(count_distinct(group.remap), "gemv");
             return launch(deps);
         }
 
@@ -895,9 +971,12 @@ private:
             cache.lead_decode(ids, stream);
             st.plan_ms += ms_since(t_plan) - (st.read_ms - r0);
             std::vector<event::ptr> deps{remap_mem->copy_from(stream, group.remap.data(), 0, 0, n * sizeof(int32_t), false)};
+            if (trace)
+                trace_path(count_distinct(ids), "gemv");
             return launch(deps);
         }
 
+        const size_t distinct_ids = (dpas_candidate || trace) ? count_distinct(ids) : 0;
         std::vector<int32_t> remap(n);
         std::vector<char> done(n, 0);
         size_t left = n;
@@ -911,10 +990,39 @@ private:
             const size_t covered = cache.plan_pass(ids, done, remap, stream);
             OPENVINO_ASSERT(covered > 0, "[GPU] expert cache: no progress (", left, " positions left)");
             left -= covered;
+            size_t verified_distinct = 0;
+            // A partial first pass (or any later pass) must never enter the sort, which cannot accept -1.
+            const bool fully_resident = dpas_candidate && covered == n && left == 0 &&
+                                        cache.verify_resident(ids, remap, verified_distinct) &&
+                                        verified_distinct == distinct_ids;
+            const bool use_dpas = dpas_candidate && fully_resident;
+            trace_path(distinct_ids, use_dpas ? "dpas" : "gemv");
+            if (use_dpas) {
+                OPENVINO_ASSERT(verified_distinct == distinct_ids, "[GPU] expert cache: non-injective DPAS mapping");
+                static const bool mutate = [] {
+                    const char* v = std::getenv("OV_GPU_EXPERT_CACHE_DPAS_MUTATE");
+                    return v && v[0] == '1' && v[1] == '\0';
+                }();
+                if (mutate && verified_distinct > 1) {
+                    const int32_t a = remap.front();
+                    const auto it = std::find_if(remap.begin(), remap.end(), [a](int32_t s) { return s != a; });
+                    const int32_t b = *it;
+                    for (auto& slot : remap)
+                        if (slot == a) slot = b;
+                        else if (slot == b) slot = a;
+                }
+            }
             remap_mem->copy_from(stream, remap.data(), 0, 0, n * sizeof(int32_t), true);
             std::vector<event::ptr> deps;
             if (ev) {
                 deps.push_back(ev);
+            }
+            if (use_dpas) {
+                // RISK: DPAS accumulation differs from GEMV; numerical and text gates must run before enabling in production.
+                ev = execute_stage(deps, instance, t1d[0]);
+                for (size_t stage = 1; stage < t1d.size(); ++stage)
+                    ev = execute_stage({ev}, instance, t1d[stage]);
+                continue;
             }
             if (has_stage(t1_quant) && !quantized) {
                 deps = {execute_stage(deps, instance, t1_quant)};
