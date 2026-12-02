@@ -517,6 +517,11 @@ KERNEL(paged_gated_delta_net_opt)
             FUNC_CALL(d_on_lanes_token)(state, qv, kv, v_val, b_g, b_beta, o_val);
             if (lane == 0)
                 VSTORE_VB(op, o_val);
+#if ROUND_STATE
+            unroll_for(int p = 0; p < V_BLOCK_SIZE; ++p)
+                unroll_for(int c = 0; c < K_LANE_ELEMS; ++c)
+                    state[p][c] = FUNC(pgdn_round_state)(state[p][c]);
+#endif
             qp += q_token_stride;
             kp += k_token_stride;
             vp += v_token_stride;
@@ -643,6 +648,16 @@ KERNEL(paged_gated_delta_net_opt)
                 unroll_for(int a = 0; a < ACC_WAYS; ++a) o += out_acc[a];
 
                 BLOCK_WRITEN(OUTPUT_TYPE, 1, op, 0, PGDN_SENC(O_KT, o));
+#endif
+#if ROUND_STATE
+#    if D_LANES
+                unroll_for(int p = 0; p < V_BLOCK_SIZE; ++p)
+                    unroll_for(int c = 0; c < K_LANE_ELEMS; ++c)
+                        state[p][c] = FUNC(pgdn_round_state)(state[p][c]);
+#    else
+                unroll_for(int d = 0; d < K_HEAD_DIM; ++d)
+                    state[d] = FUNC(pgdn_round_state)(state[d]);
+#    endif
 #endif
                 // The output is a contiguous [token][v_head][v] tensor with no
                 // padding, so op advances by V_HEAD_NUM * V_HEAD_DIM per token,

@@ -28,6 +28,8 @@ enum GatherMatmulT1DpasBufferIdx {
 
 // The DPAS prefill applies to t1 / u1 weights with 128-value scale groups and K a multiple of the unit (256 / 128).
 bool gathermatmul_t1_dpas_supported(const RuntimeParams& params);
+bool expert_cache_dpas_prefill_enabled();
+size_t gathermatmul_t1_dpas_expert_count(const RuntimeParams& params);
 // Tokens from which execute() takes it (OV_GPU_GATHERMATMUL_T1_DPAS_MIN_TOKENS, default 16; 0 disables).
 size_t gathermatmul_t1_dpas_min_tokens();
 // Upper bound on 8-row subtiles for rows packed rows over n_experts experts.

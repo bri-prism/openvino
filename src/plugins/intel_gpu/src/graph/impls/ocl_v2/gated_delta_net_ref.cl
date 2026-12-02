@@ -8,6 +8,11 @@
 #include "include/batch_headers/sub_group_block_write.cl"
 #include "include/batch_headers/sub_group_shuffle.cl"
 
+#if ROUND_STATE
+// A volatile half makes the store/reload rounding observable to the OpenCL compiler.
+inline float FUNC(round_state)(float x) { volatile half stored = convert_half_rte(x); return convert_float(stored); }
+#endif
+
 inline float FUNC(l2norm_scale)(float sum, float extra_scale, float eps) {
     sum = sub_group_reduce_add(sum);
     sum = sub_group_broadcast(sum, 0);
@@ -286,6 +291,13 @@ KERNEL(gated_delta_net_ref)
                 output[out_offset + curr_iv] = TO_OUTPUT_TYPE(b_output_vec[v_idx]);
             }
         }
+#    if ROUND_STATE
+        // Match the stored state seen by the next one-token call, after output.
+        for (int vi = 0; vi < V_BLOCK_SIZE; ++vi)
+            for (int c = 0; c < K_CHUNKS; ++c)
+                for (int j = 0; j < 8; ++j)
+                    h_state[vi][c][j] = FUNC(round_state)(h_state[vi][c][j]);
+#    endif
 #else
         if (lid == 0) {
             int g_idx = (b * T_len + t) * H_len + h;
@@ -342,6 +354,10 @@ KERNEL(gated_delta_net_ref)
                 }
 
                 output[out_offset + curr_iv] = TO_OUTPUT_TYPE(b_output);
+#    if ROUND_STATE
+                for (int ki = 0; ki < K_len; ++ki)
+                    h_state_f[v_idx][ki] = FUNC(round_state)(h_state_f[v_idx][ki]);
+#    endif
             }
         }
 #endif
