@@ -8,6 +8,11 @@
 #include "include/batch_headers/sub_group_block_write.cl"
 #include "include/batch_headers/sub_group_shuffle.cl"
 
+#if ROUND_STATE
+// A volatile half makes the store/reload rounding observable to the OpenCL compiler.
+inline float FUNC(round_state)(float x) { volatile half stored = convert_half_rte(x); return convert_float(stored); }
+#endif
+
 inline float FUNC(l2norm_scale)(float sum, float extra_scale, float eps) {
     sum = sub_group_reduce_add(sum);
     sum = sub_group_broadcast(sum, 0);
@@ -203,9 +208,20 @@ KERNEL(gated_delta_net_ref)
 #if (K_HEAD_DIM == 128 && (V_HEAD_DIM % V_BLOCK_SIZE == 0))
         // 2. LOAD COMMON TIMESTEP DATA
         int g_idx = (b * T_len + t) * H_len + h;
-        float b_g = exp(convert_float(g[g_idx]));
         float b_beta = convert_float(beta[g_idx]);
         const int lane_k_base = lid * (K_HEAD_DIM / SUBGROUP_SIZE);
+#    if PER_KEY_GATE
+        // Row lane_k_base + 8 c + j of this lane's state slice decays by exp(gate[.., row]).
+        float8 g_vec[K_CHUNKS];
+#        pragma unroll
+        for (int c = 0; c < K_CHUNKS; c++) {
+#        pragma unroll
+            for (int j = 0; j < 8; j++)
+                g_vec[c][j] = exp(convert_float(g[g_idx * K_HEAD_DIM + lane_k_base + c * 8 + j]));
+        }
+#    else
+        float b_g = exp(convert_float(g[g_idx]));
+#    endif
 
         int q_offset = b * Q_B_STRIDE + t * Q_T_STRIDE + (hk + query_offset) * K_len;
         int k_offset = b * K_B_STRIDE + t * K_T_STRIDE + (hk + key_offset) * K_len;
@@ -236,7 +252,11 @@ KERNEL(gated_delta_net_ref)
             float dot_part_k = 0.0f;
 #    pragma unroll
             for (int c = 0; c < K_CHUNKS; c++) {
+#    if PER_KEY_GATE
+                float8 s = h_state[v_idx][c] * g_vec[c];
+#    else
                 float8 s = h_state[v_idx][c] * (float8)(b_g);
+#    endif
                 h_state[v_idx][c] = s;
                 dot_part_k += FUNC(dot8_fma)(s, b_k[c]);
             }
@@ -271,10 +291,19 @@ KERNEL(gated_delta_net_ref)
                 output[out_offset + curr_iv] = TO_OUTPUT_TYPE(b_output_vec[v_idx]);
             }
         }
+#    if ROUND_STATE
+        // Match the stored state seen by the next one-token call, after output.
+        for (int vi = 0; vi < V_BLOCK_SIZE; ++vi)
+            for (int c = 0; c < K_CHUNKS; ++c)
+                for (int j = 0; j < 8; ++j)
+                    h_state[vi][c][j] = FUNC(round_state)(h_state[vi][c][j]);
+#    endif
 #else
         if (lid == 0) {
             int g_idx = (b * T_len + t) * H_len + h;
+#    if !PER_KEY_GATE
             float b_g = exp(convert_float(g[g_idx]));
+#    endif
             float b_beta = convert_float(beta[g_idx]);
 
             int q_offset = b * Q_B_STRIDE + t * Q_T_STRIDE + (hk + query_offset) * K_len;
@@ -308,7 +337,11 @@ KERNEL(gated_delta_net_ref)
 
                 float h_k = 0.0f;
                 for (int k_idx = 0; k_idx < K_len; k_idx++) {
+#    if PER_KEY_GATE
+                    h_state_f[v_idx][k_idx] *= exp(convert_float(g[g_idx * K_HEAD_DIM + k_idx]));
+#    else
                     h_state_f[v_idx][k_idx] *= b_g;
+#    endif
                     h_k = fma(h_state_f[v_idx][k_idx], k_norm[k_idx], h_k);
                 }
 
@@ -321,6 +354,10 @@ KERNEL(gated_delta_net_ref)
                 }
 
                 output[out_offset + curr_iv] = TO_OUTPUT_TYPE(b_output);
+#    if ROUND_STATE
+                for (int ki = 0; ki < K_len; ++ki)
+                    h_state_f[v_idx][ki] = FUNC(round_state)(h_state_f[v_idx][ki]);
+#    endif
             }
         }
 #endif

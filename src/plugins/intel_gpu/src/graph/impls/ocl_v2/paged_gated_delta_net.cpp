@@ -53,49 +53,17 @@ size_t get_vec_size(const RuntimeParams& params) {
     return vec_size;
 }
 
-// A call with few tokens per subsequence, decode included: up to 4 tokens for
-// one subsequence; for more, at most 8 tokens per subsequence on average for an
-// f32 query and at most 16 otherwise. The host sees only the totals, so the
-// average stands for the lengths.
-//
-// NOTE: The thresholds are deliberately powers of 2. They were chosen on Panther
-// Lake at (k_head_dims, v_head_dims) = (128, 128) with 16 key and 32 value
-// heads, in f16 and in f32 alike from the crossovers measured with one and
-// with two subsequences, and serve the other head sizes as well.
-// TODO: Consider retuning these thresholds for other devices, other (K, V) head
-// sizes and other numbers of subsequences.
-bool is_short_call(const RuntimeParams& params) {
-    const auto& q_layout = params.get_input_layout(paged_gated_delta_net::QUERY);
-    const auto& q_shape = q_layout.get_partial_shape();
-    const auto& seq_shape = params.get_input_layout(paged_gated_delta_net::SUBSEQUENCE_BEGINS).get_partial_shape();
-    if (q_shape[0].is_dynamic() || seq_shape[0].is_dynamic() || seq_shape[0].get_length() < 2) {
-        return false;
-    }
-    const auto tokens = q_shape[0].get_length();
-    const auto sequences = seq_shape[0].get_length() - 1;
-    const int64_t per_sequence = q_layout.data_type == ov::element::f32 ? 8 : 16;
-    return sequences == 1 ? tokens <= 4 : tokens <= per_sequence * sequences;
+// Scalar-gate calls use the decode arithmetic for every sequence length.
+bool has_per_key_gate(const RuntimeParams& params) {
+    return params.get_input_layout(paged_gated_delta_net::GATE).get_partial_shape().size() == 3;
 }
 
-// Xe cores: the slices times the sub-slices per slice, or 0 where the driver
-// does not report them.
-size_t get_xe_core_count(const cldnn::device_info& info) {
-    return static_cast<size_t>(info.num_slices) * info.num_sub_slices_per_slice;
-}
-
-// A call runs in the short stage where is_short_call() holds, and every call does
-// on devices with more than 20 Xe cores.
-//
-// NOTE: On the B70 (BMG-G31), the general stage's kernel run on its own, at
-// (k_head_dims, v_head_dims) = (128, 128) with 16 key and 32 value heads, in f16,
-// for one subsequence, was on par with the short kernel at 256 tokens and faster
-// on longer subsequences up to 16Ki tokens, but the gain did not appear inside
-// Qwen3.5-9B-int4-ov. The cause is not known, nor whether it lies in the general
-// stage's kernel.
-// TODO: Find the cause on the B70 and run the general stage on the devices with
-// more than 20 Xe cores again.
 bool uses_short_stage(const RuntimeParams& params) {
-    return get_xe_core_count(params.get_device_info()) > 20 || is_short_call(params);
+    // The short kernel has no per-key gate path.
+    if (has_per_key_gate(params))
+        return false;
+    // Use the same arithmetic as decode for all scalar-gate lengths.
+    return true;
 }
 
 class PagedGatedDeltaNetBaseGenerator : public KernelGenerator {
@@ -129,6 +97,10 @@ protected:
         jit.make("Q_L2_NORM_EPS", desc->q_l2_norm_eps);
         jit.make("K_L2_NORM_EPS", desc->k_l2_norm_eps);
         jit.make("SCALE_FACTOR", scale_factor);
+        const auto state_type = params.get_input_layout(paged_gated_delta_net::RECURRENT_STATE_TABLE).data_type;
+        jit.make("ROUND_STATE", state_type == ov::element::f16 || state_type == ov::element::bf16);
+        // gate [tokens, H] (one decay per head) or [tokens, H, K] (per-key decay, KDA; ref kernel only)
+        jit.make("PER_KEY_GATE", params.get_input_layout(4).get_partial_shape().size() == 3 ? 1 : 0);
 
         return jit;
     }
@@ -364,7 +336,7 @@ public:
         // The general stage is always added, and added first: set_kernels() gives
         // the i-th compiled kernel to the i-th stage declared with make_stage().
         add_stage(paged_gated_delta_net, params);
-        if (params.is_dynamic() || uses_short_stage(params)) {
+        if ((params.is_dynamic() && !has_per_key_gate(params)) || uses_short_stage(params)) {
             add_stage(paged_gated_delta_net_short, params);
         }
     }

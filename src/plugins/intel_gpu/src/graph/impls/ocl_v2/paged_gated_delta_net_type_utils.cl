@@ -35,3 +35,10 @@
 #define PGDN_SENC_BF16(f) _convert_bfloat16_as_ushort(f)
 #define PGDN_SDEC(KT, x)  CAT(PGDN_SDEC_, KT)(x)
 #define PGDN_SENC(KT, f)  CAT(PGDN_SENC_, KT)(f)
+
+#if ROUND_STATE
+inline float FUNC(pgdn_round_state)(float x) {
+    volatile INPUT3_TYPE stored = PGDN_SENC(S_KT, x);
+    return PGDN_SDEC(S_KT, stored);
+}
+#endif

@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -270,6 +272,18 @@ std::list<std::tuple<primitive_id, memory::ptr, cache_tuple>> propagate_constant
     auto outputs = net->get_outputs();
 
     std::list<std::tuple<primitive_id, memory::ptr, cache_tuple>> ret;
+    if (std::getenv("OV_GPU_CONSTPROP_TRACE")) {
+        size_t in_bytes = 0, out_bytes = 0;
+        for (auto& cin : const_inputs) in_bytes += cin->get_attached_memory_ptr() ? cin->get_attached_memory_ptr()->size() : 0;
+        for (auto& out : outputs) {
+            const auto sz = out->output_memory_ptr()->size();
+            out_bytes += sz;
+            if (sz > (32u << 20))
+                std::fprintf(stderr, "[constprop] out %s %s %.1f MB%c", out->id().c_str(), out->get_output_layout().to_short_string().c_str(), sz / 1048576.0, 10);
+        }
+        std::fprintf(stderr, "[constprop] %zu inputs %.2f GiB -> %zu outputs %.2f GiB%c", const_inputs.size(), in_bytes / 1073741824.0, outputs.size(),
+                     out_bytes / 1073741824.0, 10);
+    }
     for (auto& out : outputs) {
         cache_tuple cache_info{};
         auto it = weightless_cache_map.find(out->id());

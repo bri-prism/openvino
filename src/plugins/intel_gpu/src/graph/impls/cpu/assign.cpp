@@ -6,6 +6,8 @@
 #include "registry/implementation_map.hpp"
 #include "register.hpp"
 
+#include <cstdlib>
+
 namespace cldnn {
 namespace cpu {
 
@@ -56,6 +58,19 @@ struct assign_impl : public typed_primitive_impl<assign> {
                         " assign output layout: ", instance.get_output_layout().to_short_string());
 
         auto& stream = instance.get_network().get_stream();
+
+        // On an in-order queue the copy is already ordered after the producer of the input and before every later
+        // reader of the variable, so the host does not have to drain the queue and block on the copy. Opt-in while
+        // it is being validated: OV_GPU_ASSIGN_ASYNC=1. USM to USM only; other memory pairs keep the blocking path.
+        static const bool async_assign = std::getenv("OV_GPU_ASSIGN_ASYNC") != nullptr;
+        const auto& src = instance.input_memory();
+        if (async_assign && stream.get_queue_type() == QueueTypes::in_order &&
+            memory_capabilities::is_usm_type(src.get_allocation_type()) &&
+            memory_capabilities::is_usm_type(variable.get_memory()->get_allocation_type())) {
+            const auto ev = variable.get_memory()->copy_from(stream, src, 0, 0, variable.get_layout().bytes_count(), false);
+            variable.set();
+            return ev;
+        }
 
         stream.wait_for_events(events);
 

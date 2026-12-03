@@ -4,6 +4,16 @@
 
 #include "intel_gpu/plugin/transformations_pipeline.hpp"
 
+#include "openvino/core/graph_util.hpp"
+#include "openvino/core/parallel.hpp"
+#include "openvino/core/rt_info.hpp"
+#include "openvino/op/gather.hpp"
+#include "openvino/op/reduce_sum.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/scatter_elements_update.hpp"
+#include "openvino/op/topk.hpp"
+#include "openvino/op/unsqueeze.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -44,6 +54,7 @@
 #include "openvino/core/partial_shape.hpp"
 #include "openvino/core/shape.hpp"
 #include "openvino/op/concat.hpp"
+#include "openvino/core/rt_info.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/convert.hpp"
@@ -72,6 +83,7 @@
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/paged_gated_delta_net.hpp"
+#include "openvino/op/paged_sparse_attention.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/read_value_base.hpp"
 #include "openvino/op/util/sub_graph_base.hpp"
@@ -95,6 +107,9 @@
 #include "plugin/transformations/fuse_rope_input_deinterleave.hpp"
 #include "transformations/common_optimizations/moe_op_fusion.hpp"
 #include "transformations/op_conversions/convert_gather_matmul_to_compressed.hpp"
+#include "plugin/transformations/convert_paged_qsa_indexer_inputs.hpp"
+#include "plugin/transformations/convert_paged_sparse_attn_inputs.hpp"
+#include "plugin/transformations/convert_sparse_attention.hpp"
 #include "plugin/transformations/convert_stridedslices_to_variadicsplit.hpp"
 #include "plugin/transformations/decompose_one_hot_non_const_values.hpp"
 #include "plugin/transformations/decompose_reduce_scalar_output.hpp"
@@ -240,6 +255,11 @@
 #include "transformations/resolve_names_collisions.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/rt_info/keep_const_precision.hpp"
+#include "openvino/op/gguf_block_dequant.hpp"
+#include "intel_gpu/op/gather_matmul_raw.hpp"
+#include "transformations/rt_info/decompression.hpp"
+#include "transformations/rt_info/dequantization_node.hpp"
+#include "transformations/rt_info/disable_constant_folding.hpp"
 #include "transformations/smart_reshape/matmul_sr.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/matmul.hpp"
@@ -444,6 +464,7 @@ bool has_shared_kv_cache_vars(const std::shared_ptr<ov::Model>& model) {
     }
     return false;
 }
+
 }  // namespace
 
 static bool should_decompose_sdpa_for_memory_size(size_t max_size,
@@ -473,6 +494,301 @@ namespace cldnn {
 extern bool query_microkernels_supported(cldnn::engine& e, const cldnn::ExecutionConfig& config);
 extern bool check_cm_jit_support(cldnn::engine& e, const cldnn::ExecutionConfig& config);
 }  // namespace cldnn
+
+namespace {
+// GatherMatmulCompressed passes zero points to the oneDNN grouped matmul as a tensor shaped like the scales, in the
+// weights' type, and treats a single-element zero point as absent (ops/gather_matmul.cpp: has_zp = shape_size > 1), which
+// silently drops it. ConvertGatherMatmulToGatherMatmulCompressed keeps scalar zero points scalar, so any standalone
+// GatherMatmulCompressed with one (e.g. ternary GGUF experts: u2 codes, zero point 1) gets wrong results. Broadcast it to
+// the scales' shape in the weights' type (one zero point per group: negligible). Ternary u2 can instead go to base-3 t1.
+bool gathermatmul_u1_requested() {
+    static const bool on = [] {
+        const char* e = std::getenv("OV_GPU_GATHERMATMUL_U1");
+        return e && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+// u1 (binary) GatherMatmulCompressed for the u1 kernel: opted in, a scalar float zero point (0.5 from the GGUF
+// frontend), no bias, K and the scale groups in whole 64-value blocks.
+bool gathermatmul_u1_supported(const std::shared_ptr<ov::Node>& node) {
+    if (!gathermatmul_u1_requested() || node->get_input_size() < 6 || node->get_input_element_type(1) != ov::element::u1) {
+        return false;
+    }
+    const auto weights = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(1));
+    const auto zp = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(5));
+    const auto scales = node->input_value(4);
+    if (!weights || !zp || !zp->get_element_type().is_real() || ov::shape_size(zp->get_shape()) != 1 ||
+        node->get_input_partial_shape(3).is_dynamic() || ov::shape_size(node->get_input_shape(3)) > 1 ||
+        scales.get_partial_shape().is_dynamic()) {
+        return false;
+    }
+    const auto& w_shape = weights->get_shape();
+    if (w_shape.size() != 3 || w_shape[2] % 64 != 0) {
+        return false;
+    }
+    const size_t groups = ov::shape_size(scales.get_shape()) / (w_shape[0] * w_shape[1]);
+    return groups > 0 && w_shape[2] % groups == 0 && (w_shape[2] / groups) % 64 == 0;
+}
+
+bool gathermatmul_t1_requested() {
+    static const bool on = [] {
+        const char* e = std::getenv("OV_GPU_GATHERMATMUL_T1");
+        return e && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+// u2 GatherMatmulCompressed that can run as base-3 ternary (t1): opted in, codes {0, 1, 2} only, scalar zero point 1,
+// no bias, K and the scale groups in whole 64-value blocks. u2 has no other GPU expert kernel (the oneDNN grouped
+// matmul has no u2 microkernel), so other u2 GatherMatmuls are left uncompressed.
+bool gathermatmul_u2_is_t1(const std::shared_ptr<ov::Node>& node) {
+    if (!gathermatmul_t1_requested() || node->get_input_size() < 6 || node->get_input_element_type(1) != ov::element::u2) {
+        return false;
+    }
+    const auto weights = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(1));
+    const auto zp = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(5));
+    const auto scales = node->input_value(4);
+    if (!weights || !zp || ov::shape_size(zp->get_shape()) != 1 || zp->cast_vector<int64_t>()[0] != 1 ||
+        node->get_input_partial_shape(3).is_dynamic() || ov::shape_size(node->get_input_shape(3)) > 1 ||
+        scales.get_partial_shape().is_dynamic()) {
+        return false;
+    }
+    const auto& w_shape = weights->get_shape();
+    if (w_shape.size() != 3 || w_shape[2] % 64 != 0) {
+        return false;
+    }
+    const size_t groups = ov::shape_size(scales.get_shape()) / (w_shape[0] * w_shape[1]);
+    if (groups == 0 || w_shape[2] % groups != 0 || (w_shape[2] / groups) % 64 != 0) {
+        return false;
+    }
+    const auto* raw = static_cast<const uint8_t*>(weights->get_data_ptr());
+    const size_t bytes = weights->get_byte_size();
+    for (size_t i = 0; i < bytes; ++i) {
+        if ((raw[i] & (raw[i] >> 1) & 0x55) != 0) {  // some 2-bit code equals 3
+            return false;
+        }
+    }
+    return true;
+}
+
+// u1 weights stay compressed only for the binary GatherMatmul kernel. A u1 constant that did not become a
+// GatherMatmulCompressed weight (a dense MatMul / FullyConnected: no u1 FC kernel here) gets its decompression
+// unmarked so the following ConstantFolding turns it into f16 as before.
+class FoldStrayU1Weights : public ov::pass::ModelPass {
+public:
+    OPENVINO_MODEL_PASS_RTTI("FoldStrayU1Weights");
+    bool run_on_model(const std::shared_ptr<ov::Model>& model) override {
+        bool changed = false;
+        for (const auto& node : model->get_ordered_ops()) {
+            const auto c = ov::as_type_ptr<ov::op::v0::Constant>(node);
+            if (!c || c->get_element_type() != ov::element::u1) {
+                continue;
+            }
+            bool expert = false;
+            for (const auto& in : c->output(0).get_target_inputs()) {
+                expert |= ov::is_type<ov::op::internal::GatherMatmulCompressed>(in.get_node()) && in.get_index() == 1;
+            }
+            if (expert) {
+                continue;
+            }
+            ov::disable_keep_const_precision(c);
+            std::vector<ov::Node*> frontier{c.get()};
+            for (int depth = 0; depth < 6 && !frontier.empty(); ++depth) {
+                std::vector<ov::Node*> next;
+                for (auto* n : frontier) {
+                    for (const auto& in : n->output(0).get_target_inputs()) {
+                        auto* user = in.get_node();
+                        if (!ov::is_type<ov::op::v0::Convert>(user) && !ov::is_type<ov::op::v1::Subtract>(user) &&
+                            !ov::is_type<ov::op::v1::Multiply>(user) && !ov::is_type<ov::op::v1::Reshape>(user)) {
+                            continue;
+                        }
+                        const auto sp = user->shared_from_this();
+                        ov::enable_constant_folding(sp);
+                        ov::unmark_dequantization_node(sp);
+                        ov::unmark_as_decompression(sp);
+                        next.push_back(user);
+                    }
+                }
+                frontier = std::move(next);
+            }
+            changed = true;
+        }
+        return changed;
+    }
+};
+
+// GGUF PTQ1_0 expert weights kept as raw blocks by the frontend (OV_GGUF_RAW_BLOCKS=1): GatherMatmul reads the u8
+// block bytes directly (ops/gather_matmul.cpp, gathermatmul_t1_dpas.cl WEIGHTS_PTQ1). GatherMatmul does not check K
+// against its weight shape, so the u8 [E, N, K / 128 * 28] constant can be its input; GGUFBlockDequant then drops out.
+// debug (OV_GPU_RAW_PTQ1_TRACE): report MatMuls with a 56-wide input and GatherMatmuls with u8 weights
+class ScanRawPTQ1 : public ov::pass::ModelPass {
+public:
+    OPENVINO_MODEL_PASS_RTTI("ScanRawPTQ1");
+    explicit ScanRawPTQ1(std::string tag) : m_tag(std::move(tag)) {}
+    bool run_on_model(const std::shared_ptr<ov::Model>& model) override {
+        size_t gm = 0, mm = 0;
+        for (const auto& n : model->get_ordered_ops()) {
+            if (ov::is_type<ov::intel_gpu::op::GatherMatmulRaw>(n)) ++gm;
+            if (!ov::is_type<ov::op::v0::MatMul>(n)) continue;
+            for (size_t i = 0; i < 2; ++i) {
+                bool has56 = false;
+                for (const auto& d : n->get_input_partial_shape(i)) has56 |= d.is_static() && d.get_length() == 56;
+                if (has56) {
+                    ++mm;
+                    std::fprintf(stderr, "[scan %s] MatMul %s in%zu from %s(%s)\n", m_tag.c_str(), n->get_friendly_name().c_str(), i,
+                                 n->get_input_node_ptr(i)->get_type_name(), n->get_input_node_ptr(i)->get_friendly_name().c_str());
+                }
+            }
+        }
+        std::fprintf(stderr, "[scan %s] marked GatherMatmul %zu, MatMul-56 %zu\n", m_tag.c_str(), gm, mm);
+        return false;
+    }
+
+private:
+    std::string m_tag;
+};
+
+class ConvertGatherMatmulRawPTQ1 : public ov::pass::ModelPass {
+public:
+    OPENVINO_MODEL_PASS_RTTI("ConvertGatherMatmulRawPTQ1");
+    bool run_on_model(const std::shared_ptr<ov::Model>& model) override {
+        bool changed = false;
+        if (std::getenv("OV_GPU_RAW_PTQ1_TRACE")) {
+            for (const auto& node : model->get_ordered_ops()) {
+                if (std::string(node->get_type_name()) == "GGUFBlockDequant") {
+                    std::fprintf(stderr, "[raw-ptq1] %s consumers:", node->get_friendly_name().c_str());
+                    for (auto& t : node->output(0).get_target_inputs()) {
+                        std::fprintf(stderr, " %s(%s)", t.get_node()->get_type_name(), t.get_node()->get_friendly_name().c_str());
+                        for (auto& t2 : t.get_node()->output(0).get_target_inputs())
+                            std::fprintf(stderr, " -> %s(%s)", t2.get_node()->get_type_name(), t2.get_node()->get_friendly_name().c_str());
+                    }
+                    std::fprintf(stderr, "\n");
+                }
+            }
+        }
+        if (std::getenv("OV_GPU_RAW_PTQ1_OFF")) {
+            return false;
+        }
+        // GGUFBlockDequant that does not reach a GatherMatmul (e.g. MLA k_b / v_b): no GPU kernel, so evaluate it
+        // into an f16 constant here (a small, one-time decode).
+        for (const auto& node : model->get_ordered_ops()) {
+            const auto dq = ov::as_type_ptr<ov::op::internal::GGUFBlockDequant>(node);
+            if (!dq) {
+                continue;
+            }
+            bool to_gm = false;
+            std::function<void(ov::Node*, int)> walk = [&](ov::Node* x, int d) {
+                for (auto& t : x->output(0).get_target_inputs()) {
+                    auto* u = t.get_node();
+                    if (ov::is_type<ov::op::internal::GatherMatmul>(u) && t.get_index() == 1) {
+                        to_gm = true;
+                    } else if (d < 3 && ov::is_type<ov::op::v0::Convert>(u)) {
+                        walk(u, d + 1);
+                    }
+                }
+            };
+            walk(dq.get(), 0);
+            const auto blocks = ov::as_type_ptr<ov::op::v0::Constant>(dq->get_input_node_shared_ptr(0));
+            if (to_gm || !blocks) {
+                continue;
+            }
+            ov::TensorVector out{ov::Tensor(dq->get_output_element_type(0), dq->get_output_shape(0))};
+            ov::TensorVector in{ov::Tensor(blocks->get_element_type(), blocks->get_shape(), const_cast<void*>(blocks->get_data_ptr()))};
+            OPENVINO_ASSERT(dq->evaluate(out, in), "GGUFBlockDequant evaluate failed for ", dq->get_friendly_name());
+            auto c = std::make_shared<ov::op::v0::Constant>(out[0]);
+            c->set_friendly_name(dq->get_friendly_name());
+            ov::copy_runtime_info(dq, c);
+            ov::replace_node(dq, c);
+            changed = true;
+        }
+        for (const auto& node : model->get_ordered_ops()) {
+            if (!ov::is_type<ov::op::internal::GatherMatmul>(node) || ov::is_type<ov::op::internal::GatherMatmulCompressed>(node)) {
+                continue;
+            }
+            auto src = node->get_input_node_shared_ptr(1);
+            while (ov::is_type<ov::op::v0::Convert>(src)) {
+                src = src->get_input_node_shared_ptr(0);
+            }
+            const auto dq = ov::as_type_ptr<ov::op::internal::GGUFBlockDequant>(src);
+            if (!dq || (dq->get_block_type() != "ptq1_0" && dq->get_block_type() != "q1_0") || dq->get_block_values() != 128) {
+                continue;
+            }
+            const auto blocks = ov::as_type_ptr<ov::op::v0::Constant>(dq->get_input_node_shared_ptr(0));
+            if (!blocks || blocks->get_element_type() != ov::element::u8 || blocks->get_shape().size() != 3) {
+                continue;
+            }
+            ov::enable_keep_const_precision(blocks);
+            ov::OutputVector args = node->input_values();
+            args[1] = blocks->output(0);
+            auto raw = std::make_shared<ov::intel_gpu::op::GatherMatmulRaw>(args, dq->get_k(), dq->get_block_type() == "q1_0" ? 18 : 28);
+            raw->set_friendly_name(node->get_friendly_name());
+            ov::copy_runtime_info(node, raw);
+            ov::replace_node(node, raw);
+            changed = true;
+        }
+        if (std::getenv("OV_GPU_RAW_PTQ1_TRACE")) {
+            for (const auto& n : model->get_ordered_ops()) {
+                if (!ov::is_type<ov::op::v0::MatMul>(n)) continue;
+                for (size_t i = 0; i < 2; ++i) {
+                    const auto ps = n->get_input_partial_shape(i);
+                    bool has56 = false;
+                    for (const auto& d : ps) has56 |= d.is_static() && d.get_length() == 56;
+                    if (has56) {
+                        std::fprintf(stderr, "[raw-ptq1] MatMul %s in%zu %s from %s(%s) <- %s(%s)\n", n->get_friendly_name().c_str(), i,
+                                     ps.to_string().c_str(), n->get_input_node_ptr(i)->get_type_name(), n->get_input_node_ptr(i)->get_friendly_name().c_str(),
+                                     n->get_input_node_ptr(i)->get_input_size() ? n->get_input_node_ptr(i)->get_input_node_ptr(0)->get_type_name() : "-",
+                                     n->get_input_node_ptr(i)->get_input_size() ? n->get_input_node_ptr(i)->get_input_node_ptr(0)->get_friendly_name().c_str() : "-");
+                    }
+                }
+            }
+        }
+        return changed;
+    }
+};
+
+class ExpandGatherMatmulScalarZeroPoint : public ov::pass::ModelPass {
+public:
+    OPENVINO_MODEL_PASS_RTTI("ExpandGatherMatmulScalarZeroPoint");
+    bool run_on_model(const std::shared_ptr<ov::Model>& model) override {
+        bool changed = false;
+        for (const auto& node : model->get_ordered_ops()) {
+            if (!ov::is_type<ov::op::internal::GatherMatmulCompressed>(node) || node->get_input_size() < 6) {
+                continue;
+            }
+            const auto wei_type = node->get_input_element_type(1);
+            if (wei_type == ov::element::u1) {
+                if (gathermatmul_u1_supported(node)) {
+                    node->get_rt_info()["gpu_gathermatmul_u1"] = true;
+                }
+                continue;  // never broadcast a binary (float) zero point
+            }
+            const auto zp = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(5));
+            const auto scales = node->input_value(4);
+            if (!zp || zp->get_element_type() == ov::element::dynamic || ov::shape_size(zp->get_shape()) != 1 ||
+                scales.get_partial_shape().is_dynamic() || ov::shape_size(scales.get_shape()) <= 1 || !wei_type.is_integral()) {
+                continue;
+            }
+            const auto value = zp->cast_vector<int64_t>()[0];
+            // Base-3 ternary (t1, 1.625 bits per weight): ops/gather_matmul.cpp repacks the constant.
+            if (wei_type == ov::element::u2 && gathermatmul_u2_is_t1(node)) {
+                node->get_rt_info()["gpu_gathermatmul_t1"] = true;
+                continue;
+            }
+            // oneDNN's grouped matmul takes u8/s8/u4/s4 zero points: u2/u3 weights get u8 ones
+            const auto zp_type = (wei_type == ov::element::u2 || wei_type == ov::element::u3) ? ov::element::u8 : wei_type;
+            auto full = ov::op::v0::Constant::create(zp_type, scales.get_shape(), {value});
+            full->set_friendly_name(zp->get_friendly_name() + "/broadcast");
+            ov::copy_runtime_info(zp, full);
+            node->input(5).replace_source_output(full);
+            changed = true;
+        }
+        return changed;
+    }
+};
+
+#include "two_stage_head_gpu.inc"
+}  // namespace
 
 namespace ov::intel_gpu {
 
@@ -979,7 +1295,7 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
         manager.register_pass<ov::pass::ActivationsScaling>(activations_scale_factor, infer_precision);
     }
 
-    manager.run_passes(func);
+    if (std::getenv("OV_GPU_RAW_PTQ1_TRACE")) manager.register_pass<ScanRawPTQ1>("m0"); manager.run_passes(func);
 }
 
 void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
@@ -987,8 +1303,12 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     using const_node_ptr = const std::shared_ptr<const ov::Node>;
 
     const auto& defaultPrecisions = ov::pass::low_precision::precision_set::get_int8_support();
-    const ov::element::TypeVector supported_woq_types =
+    ov::element::TypeVector supported_woq_types =
         {ov::element::u8, ov::element::i8, ov::element::u4, ov::element::i4, ov::element::u3, ov::element::u2};
+    if (gathermatmul_u1_requested()) {
+        supported_woq_types.push_back(ov::element::u1);  // binary MoE experts (GatherMatmul u1 kernel)
+    }
+    apply_two_stage_head_gpu(func);  // experiment, OV_GPU_HEAD_TWO_STAGE=k
     bool enableInt8;
     bool unroll_loop = config.get_enable_loop_unrolling();
     auto is_model_quantized = ov::pass::low_precision::LowPrecision::isFunctionQuantized(func);
@@ -1075,9 +1395,12 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
         manager.register_pass<ov::pass::TransposeMatMul>();
 
-        manager.register_pass<ov::pass::MarkDequantization>(
-            std::vector<ov::element::Type>{ov::element::i8, ov::element::u8, ov::element::i4, ov::element::u4, ov::element::u3, ov::element::u2},
-            !device_info.supports_immad);
+        // u1 joins when the binary GatherMatmul kernel is requested, or its decompression folds to f16 here
+        std::vector<ov::element::Type> dq_types{ov::element::i8, ov::element::u8, ov::element::i4, ov::element::u4, ov::element::u3, ov::element::u2};
+        if (gathermatmul_u1_requested()) {
+            dq_types.push_back(ov::element::u1);
+        }
+        manager.register_pass<ov::pass::MarkDequantization>(dq_types, !device_info.supports_immad);
         if (config.get_use_onednn() && m_context->get_engine().get_device_info().arch >= cldnn::gpu_arch::xe3p) {
             manager.register_pass<ov::pass::MarkDequantization>(
                 std::vector<ov::element::Type>{ov::element::f8e4m3, ov::element::f8e5m2, ov::element::f4e2m1, ov::element::f8e8m0},
@@ -1095,9 +1418,18 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                                                                                     ov::element::i4,
                                                                                     ov::element::i8,
                                                                                     ov::element::u8,
-                                                                                    ov::element::u3};
+                                                                                    ov::element::u3,
+                                                                                    ov::element::u2,
+                                                                                    ov::element::u1};
+            // u2 only ever runs as base-3 ternary GatherMatmul (no grouped-matmul u2 kernel)
+            std::vector<ov::element::Type> grouped_compressed_weights_types;
+            for (const auto& t : supported_compressed_weights_types) {
+                if (t != ov::element::u2 && t != ov::element::u1) {
+                    grouped_compressed_weights_types.push_back(t);
+                }
+            }
             manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(
-                supported_compressed_weights_types);
+                grouped_compressed_weights_types);
 
             // With f16 inference precision, f32 and bf16 activations are also supported: the MoE passes run before ConvertPrecision,
             // which converts them to f16. With dynamic inference precision, the model activation types are kept as is.
@@ -1107,8 +1439,13 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             }
             manager.register_pass<ov::pass::ConvertTiledMoeBlockToGatherMatmuls>(supported_compressed_weights_types,
                                                                                  supported_activation_types);
-            manager.register_pass<ov::pass::ConvertGatherMatmulToGatherMatmulCompressed>(supported_activation_types,
-                                                                                         supported_compressed_weights_types);
+            manager.register_pass<ov::pass::ConvertGatherMatmulToGatherMatmulCompressed>(
+                supported_activation_types,
+                supported_compressed_weights_types,
+                [](const std::shared_ptr<ov::op::internal::GatherMatmulCompressed>& bgm, size_t, size_t, size_t) {
+                    const auto wt = bgm->get_input_element_type(1);
+                    return (wt != ov::element::u2 || gathermatmul_u2_is_t1(bgm)) && (wt != ov::element::u1 || gathermatmul_u1_supported(bgm));
+                });
             manager.register_pass<ov::intel_gpu::FuseMoERouter>(supported_activation_types);
 
             if (!config.get_moe_disable_fusion()) {
@@ -1121,6 +1458,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 manager.register_pass<ov::intel_gpu::FuseMoERouterScale>();
                 manager.register_pass<ov::intel_gpu::FuseMOESharedExpert>();
             }
+            // Runs after the MoE fusions, which consume scalar zero points themselves.
+            manager.register_pass<ExpandGatherMatmulScalarZeroPoint>();
         }
 
         register_grouped_matmul_decomposition(manager, device_info, config, infer_precision);
@@ -1380,6 +1719,21 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                     }
                 });
         }
+        // PagedSparseAttention caches use the sparse attention page layout (see sparse_kv_quant.hpp), not the
+        // PagedAttention one: the ConvertPagedAttnInputs instance above skips them and ConvertPagedSparseAttnInputs, the
+        // same pass with the sparse layout, lays them out. The op is then lowered by CreatePagedSparseAttentionOp.
+        pass_config->set_callback<ov::pass::ConvertPagedAttnInputs>([](const std::shared_ptr<const ov::Node>& node) {
+            return ov::is_type<ov::op::internal::PagedSparseAttention>(node);
+        });
+        pass_config->set_callback<ov::intel_gpu::ConvertPagedSparseAttnInputs>(ov::intel_gpu::ConvertPagedSparseAttnInputs::skip);
+        ov::intel_gpu::ConvertPagedSparseAttnInputs::CacheConfig sparse_cache_config;
+        sparse_cache_config.precision = config.get_kv_cache_precision();
+        sparse_cache_config.key_by_channel = config.get_key_cache_quant_mode() == ov::internal::CacheQuantMode::BY_CHANNEL;
+        sparse_cache_config.page_size = cldnn::paged_attention::block_size;
+        sparse_cache_config.precision = ov::intel_gpu::ConvertPagedSparseAttnInputs::select_precision(*func, sparse_cache_config);
+        manager.register_pass<ov::intel_gpu::ConvertPagedSparseAttnInputs>(sparse_cache_config);
+        // The PagedQSAIndexer caches of the same layers, in pages of the same size.
+        manager.register_pass<ov::intel_gpu::ConvertPagedQSAIndexerInputs>(cldnn::paged_attention::block_size);
 
         pass_config->set_callback<ov::pass::ScaledDotProductAttentionDecomposition>([&](const std::shared_ptr<const ov::Node> node){
             // Never decompose if mlir-path is enabled
@@ -1810,7 +2164,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             manager.register_pass<RemoveFakeQuantizeBeforeDepthwiseConv>();
         }
 
-        manager.run_passes(func);
+        if (gathermatmul_u1_requested()) {
+            manager.register_pass<FoldStrayU1Weights>();
+        }
+
+        if (std::getenv("OV_GPU_RAW_PTQ1_TRACE")) manager.register_pass<ScanRawPTQ1>("m2"); manager.run_passes(func);
     }
 
     if (enableInt8) {
@@ -1836,7 +2194,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 return num_iter >= 16;
             });
 
-        manager.run_passes(func);
+        if (std::getenv("OV_GPU_RAW_PTQ1_TRACE")) manager.register_pass<ScanRawPTQ1>("m3"); manager.run_passes(func);
     }
 
     {
@@ -1850,7 +2208,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         precisions_map post_unroll_int_map{{ov::element::i64, ov::element::i32}};
         type_to_fuse_map post_unroll_type_to_fuse = {};
         manager.register_pass<ov::pass::ConvertPrecision>(post_unroll_int_map, post_unroll_type_to_fuse, false, false);
-        manager.run_passes(func);
+        if (std::getenv("OV_GPU_RAW_PTQ1_TRACE")) manager.register_pass<ScanRawPTQ1>("m4"); manager.run_passes(func);
     }
 
     apply_activation_scaling_transformations(func, infer_precision);
@@ -1883,7 +2241,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::intel_gpu::ConvertFullyConnectedToFullyConnectedCompressed>(device_info, cm_jit_supported);
         manager.register_pass<ov::intel_gpu::FoldActivationTranspose>();
 
-        const bool disable_horizontal_fc_fusion = GPU_DEBUG_VALUE_OR(config.get_disable_horizontal_fc_fusion(), false);
+        const bool disable_horizontal_fc_fusion = GPU_DEBUG_VALUE_OR(config.get_disable_horizontal_fc_fusion(), false) ||
+                                                  std::getenv("OV_GPU_NO_HFC_FUSION") != nullptr;  // experiment: no fused-weight copies
         const bool disable_fc_swiglu_fusion = GPU_DEBUG_VALUE_OR(config.get_disable_fc_swiglu_fusion(), false);
 
         // Ternary (u2) checkpoints on the TernOCL path run faster with gate/up merged into
@@ -1964,6 +2323,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::intel_gpu::StatelessKVFusion>();
 
         manager.register_pass<ov::pass::GLUFusion>();
+        // SparseAttention becomes the GPU SparseSDPA op, whose caches IndirectKVCache and KVCacheCompression handle.
+        manager.register_pass<ov::intel_gpu::ConvertSparseAttentionToInternal>();
         manager.register_pass<ov::intel_gpu::IndirectKVCache>();
 
         if (!has_shared_kv_cache_vars(func)) {
@@ -2130,7 +2491,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             manager.register_pass<ov::intel_gpu::PrintModelStatistics>();
         }
         manager.register_pass<ov::pass::Validate>();
-        manager.run_passes(func);
+        manager.register_pass<ConvertGatherMatmulRawPTQ1>();
+        if (std::getenv("OV_GPU_RAW_PTQ1_TRACE")) manager.register_pass<ScanRawPTQ1>("m5"); manager.run_passes(func);
     }
 #ifdef GPU_DEBUG_CONFIG
     {

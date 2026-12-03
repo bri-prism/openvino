@@ -37,10 +37,13 @@ struct GatherMatmulImpl : public ImplementationManager {
             ov::element::i4,
             ov::element::i8,
             ov::element::u8,
+            ov::element::u2,  // oneDNN grouped matmul (ternary GGUF experts)
+            ov::element::u1,  // binary GGUF experts (gathermatmul_t1 / _t1_dpas kernels, weights_u1)
         };
 
         static const std::vector<ov::element::Type_t> supported_quant_param_types = {
             ov::element::f16,
+            ov::element::u2,
             ov::element::u4,
             ov::element::i4,
             ov::element::i8,
@@ -75,7 +78,7 @@ struct GatherMatmulImpl : public ImplementationManager {
             }
         }
 
-        if (has_quant_weight) {
+        if (has_quant_weight && !desc.weights_ptq1 && !desc.weights_q1raw) {
             // ZP is a placeholder unless desc.has_zp. prepare_quantization may reorder scale/zp to byfx.
             static const std::vector<format> supported_quant_fmts = {format::bfyx, format::byfx};
             std::vector<size_t> quant_param_indices = {gather_matmul::BGMInputIdx::WEIGHT_SCALE};
