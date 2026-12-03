@@ -41,8 +41,8 @@ jobs:
       - name: checkout action
         uses: ababushk/checkout@dd591a6a2ac25618db4eda86e7e0d938f88cf01b # cherry_pick_retries
         timeout-minutes: 15
-        with:
-          sparse-checkout: .github/actions/smart-ci
+        # The sparse checkout omits the local smart-ci action on fork dispatches.
+        # A normal checkout keeps its action.yml and requirements.txt available.
 
       - name: Get affected components
         id: smart_ci
