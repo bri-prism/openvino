@@ -68,6 +68,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/impls_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/input_output_alias_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/jitter_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/module_tests/gather_matmul_tile_capacity_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/kernel_impl_params_relevance_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/layout_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/mem_reset_test.cpp
