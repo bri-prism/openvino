@@ -217,9 +217,7 @@ DispatchDataFunc GatherMatmulT1DpasGenerator::get_dispatch_data_func() const {
             break;
         default:
             // Stage 3 groups SUBT eight-row subtiles into each output tile.
-            wgs.global = {kWgSubgroups * 16,
-                          (n + kWgSubgroups * 16 - 1) / (kWgSubgroups * 16),
-                          detail::max_expert_tiles(rows, n_experts, 8 * subt(u1))};
+            wgs.global = {kWgSubgroups * 16, (n + kWgSubgroups * 16 - 1) / (kWgSubgroups * 16), detail::max_expert_tiles(rows, n_experts, 8 * subt(u1))};
             wgs.local = {kWgSubgroups * 16, 1, 1};
             push(rtp->n_tokens);
             break;

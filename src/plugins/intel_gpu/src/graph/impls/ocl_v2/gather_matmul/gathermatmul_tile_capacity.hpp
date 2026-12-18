@@ -12,7 +12,7 @@ inline size_t max_expert_tiles(size_t rows, size_t n_experts, size_t tile_rows) 
     // Keep empty-shape capacity unchanged. Every nonempty tile consumes at least one row;
     // padding adds at most tile_rows - 1 rows per expert.
     if (rows == 0 || n_experts == 0) {
-        return rows / tile_rows + (rows % tile_rows != 0) + n_experts;
+        return rows / tile_rows + (rows % tile_rows == 0 ? 0 : 1) + n_experts;
     }
     if (n_experts >= rows) {
         return rows;

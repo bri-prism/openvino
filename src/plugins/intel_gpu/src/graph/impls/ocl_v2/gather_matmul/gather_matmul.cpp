@@ -12,17 +12,17 @@
 #include "gathermatmul_scatter_gen.hpp"
 // clang-format on
 
+#include <array>
+
 #include "../primitive_ocl_base.hpp"
 #include "../utils/jitter.hpp"
 #include "../utils/kernel_generator.hpp"
 #include "common_utils/dispatch_utils.hpp"
 #include "common_utils/jitter.hpp"
 #include "gather_matmul_impl.hpp"
-#include <array>
-
+#include "gather_matmul_inst.h"
 #include "gathermatmul_t1_dpas_gen.hpp"
 #include "gathermatmul_t1_gen.hpp"
-#include "gather_matmul_inst.h"
 #include "ocl_v2/utils/fused_ops_jitter.hpp"
 
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
@@ -78,6 +78,8 @@ inline dnnl::memory::data_type convert_data_type(cldnn::data_types dt) {
         return dnnl::memory::data_type::u4;
     case cldnn::data_types::u2:
         return dnnl::memory::data_type::u2;
+    case cldnn::data_types::u3:
+        return dnnl::memory::data_type::u3;
     default:
         throw std::invalid_argument("[GPU] gather_matmul: unsupported cldnn->onednn type conversion");
     }
@@ -198,8 +200,10 @@ public:
         size_t top_k = indices_shape[1];
         const auto desc = params.typed_desc<gather_matmul>();
         const bool packed_lowbit = desc->weights_t1 || desc->weights_u1;  // packed bytes; K is t1_k
-        size_t k = packed_lowbit ? static_cast<size_t>(desc->t1_k)
-                                 : (weight_shape.size() == 4 ? weight_shape[2] * weight_shape[3] : weight_shape[2]);
+        size_t k = weight_shape.size() == 4 ? weight_shape[2] * weight_shape[3] : weight_shape[2];
+        if (packed_lowbit) {
+            k = static_cast<size_t>(desc->t1_k);
+        }
         size_t n_all_experts = weight_shape[0];
         size_t max_groups = n_all_experts * top_k;
 
@@ -386,12 +390,14 @@ private:
         auto w_dt = convert_data_type(weights_layout.data_type);
         // Zero points can be wider than the weights (e.g. u4 weights with u8 zero points).
         auto zp_dt = desc->has_zp ? convert_data_type(impl_params.input_layouts[gather_matmul::BGMInputIdx::WEIGHT_ZP].data_type) : w_dt;
+        const bool scalar_zp = desc->has_zp && ov::shape_size(impl_params.input_layouts[gather_matmul::BGMInputIdx::WEIGHT_ZP].get_shape()) == 1;
 
         const dnnl::memory::dim num_experts = static_cast<dnnl::memory::dim>(wshape[0]);
         const dnnl::memory::dim N = static_cast<dnnl::memory::dim>(wshape[1]);
         const dnnl::memory::dim K = wshape.size() == 4 ? static_cast<dnnl::memory::dim>(wshape[2] * wshape[3]) : static_cast<dnnl::memory::dim>(wshape[2]);
 
-        static const std::vector<cldnn::data_types> quantized_types = {cldnn::data_types::u4,
+        static const std::vector<cldnn::data_types> quantized_types = {cldnn::data_types::u3,
+                                                                       cldnn::data_types::u4,
                                                                        cldnn::data_types::i4,
                                                                        cldnn::data_types::u8,
                                                                        cldnn::data_types::i8,
@@ -413,7 +419,9 @@ private:
                             K);
             weight_group_size = (num_groups == 1) ? -1 : static_cast<int32_t>(K / num_groups);
             constexpr int32_t dnnl_decompression_group_alignment = 32;
-            OPENVINO_ASSERT(weight_group_size <= 0 || (weight_group_size % dnnl_decompression_group_alignment) == 0,
+            const bool symmetric_i8_group16 = weight_group_size == 16 && weights_layout.data_type == cldnn::data_types::i8 &&
+                                              scale_layout.data_type == cldnn::data_types::f16 && !desc->has_zp;
+            OPENVINO_ASSERT(weight_group_size <= 0 || (weight_group_size % dnnl_decompression_group_alignment) == 0 || symmetric_i8_group16,
                             "[GPU] gather_matmul: weight_group_size must be a multiple of ",
                             dnnl_decompression_group_alignment,
                             ", got ",
@@ -428,13 +436,17 @@ private:
             if (has_groups) {
                 // per-expert(0) × per-K-group(1) × per-N-channel(2)
                 attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1) | (1 << 2), {weight_group_size, 1}, dnnl::memory::data_type::f16);
-                if (desc->has_zp) {
+                if (desc->has_zp && scalar_zp) {
+                    attr.set_zero_points(DNNL_ARG_WEIGHTS, 0, {}, zp_dt);
+                } else if (desc->has_zp) {
                     attr.set_zero_points(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1) | (1 << 2), {weight_group_size, 1}, zp_dt);
                 }
             } else {
                 // per-expert(0) × per-N-channel(2), no K-grouping
                 attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 2), {}, dnnl::memory::data_type::f16);
-                if (desc->has_zp) {
+                if (desc->has_zp && scalar_zp) {
+                    attr.set_zero_points(DNNL_ARG_WEIGHTS, 0, {}, zp_dt);
+                } else if (desc->has_zp) {
                     attr.set_zero_points(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 2), {}, zp_dt);
                 }
             }
@@ -470,12 +482,14 @@ private:
                 const dnnl::memory::dim num_k_groups = K / weight_group_size;
                 gk->scale_md = dnnl::memory::desc({num_experts, num_k_groups, N}, s_dt, dnnl::memory::format_tag::abc);
                 if (gk->has_zp) {
-                    gk->zp_md = dnnl::memory::desc({num_experts, num_k_groups, N}, zp_dt, dnnl::memory::format_tag::abc);
+                    gk->zp_md = scalar_zp ? dnnl::memory::desc({1}, zp_dt, dnnl::memory::format_tag::a)
+                                          : dnnl::memory::desc({num_experts, num_k_groups, N}, zp_dt, dnnl::memory::format_tag::abc);
                 }
             } else {
                 gk->scale_md = dnnl::memory::desc({num_experts, N}, s_dt, dnnl::memory::format_tag::ab);
                 if (gk->has_zp) {
-                    gk->zp_md = dnnl::memory::desc({num_experts, N}, zp_dt, dnnl::memory::format_tag::ab);
+                    gk->zp_md = scalar_zp ? dnnl::memory::desc({1}, zp_dt, dnnl::memory::format_tag::a)
+                                          : dnnl::memory::desc({num_experts, N}, zp_dt, dnnl::memory::format_tag::ab);
                 }
             }
         }
